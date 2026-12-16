@@ -47,7 +47,7 @@ fn view(
                 .unwrap_or_else(|| marshal_entities::nickname(id));
             let waiting_until = watchers
                 .iter()
-                .find(|w| w.session() == id && w.until > now_ms)
+                .find(|w| w.id.0.as_ref() == id && w.until > now_ms)
                 .map(|w| w.until);
             json!({
                 "session_id": id,
@@ -64,7 +64,8 @@ fn view(
                     "machine": s.host.as_ref().map(|h| h.name.as_str()),
                     "operator": s.operator,
                     "activity": s.activity,
-                    "activity_at": s.activity_at,
+                    // Not in upstream 0.60.2's Session; kept as null so the shape matches.
+                    "activity_at": Value::Null,
                     "last_activity_at": s.last_activity_at,
                     "last_tool": s.last_tool,
                     "last_tool_at": s.last_tool_at,
@@ -77,9 +78,9 @@ fn view(
                     "git_branch": s.git_branch,
                     "pid": s.pid,
                     "channels_enabled": s.channels_enabled,
-                    "harness": s.harness,
-                    // MUS-3: a claimed role, which reaches this session by name.
-                    "role": s.identity.as_deref().filter(|i| *i != "none"),
+                    "harness": Value::Null,
+                    // MUS-3 roles are Castor-only; upstream 0.60.2 has none.
+                    "role": Value::Null,
                 },
             })
         })
