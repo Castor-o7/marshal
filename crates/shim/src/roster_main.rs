@@ -39,7 +39,9 @@ fn address_file() -> Option<String> {
 fn main() -> Result<()> {
     let mut argv = std::env::args().skip(1);
     match argv.next().as_deref() {
-        None => {}
+        // `roster` too: rally and the YGG helper run `<command> roster`, as they
+        // did with Castor's `marshal-shim roster`.
+        None | Some("roster") => {}
         Some("-V" | "--version") => {
             println!("marshal-roster {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
