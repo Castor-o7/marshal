@@ -147,7 +147,6 @@ mod tests {
             current_task: Some("anything at all".into()),
             session_name: None,
             activity: Some("idle".into()),
-            activity_at: Some(3),
             kind: None,
             connected_at: 1,
             last_activity_at: Some(2),
@@ -163,8 +162,6 @@ mod tests {
             channels_enabled: None,
             acks_pushes: None,
             agent_id: None,
-            harness: None,
-            identity: None,
         })
     }
 
@@ -180,7 +177,10 @@ mod tests {
         assert_eq!(row["declared"]["last_activity_at"], 2);
         // MAR-58: when the activity last changed sits beside it, as a claim.
         assert_eq!(row["declared"]["activity"], "idle");
-        assert_eq!(row["declared"]["activity_at"], 3);
+        // Upstream 0.60.2 has no activity_at, harness or role: kept, as null.
+        assert!(row["declared"]["activity_at"].is_null());
+        assert!(row["declared"]["harness"].is_null());
+        assert!(row["declared"]["role"].is_null());
         assert!(row["recorded"].get("activity_at").is_none());
         assert!(row["recorded"].get("current_task").is_none());
         assert!(row["recorded"].get("last_activity_at").is_none());
@@ -192,7 +192,6 @@ mod tests {
             Arc::new(WakeWatcher {
                 id: WakeWatcherId(Arc::from("a")),
                 until,
-                session_id: None,
             })
         };
         let v = view(&[session()], &[], &[watcher(101)], 100);
