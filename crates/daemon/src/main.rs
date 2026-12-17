@@ -155,7 +155,19 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let myko_bind = tls_front.as_ref().map_or(bind_addr, |front| front.myko);
+    // Plain mode gets a front too (MAR-102): the public address is the
+    // daemon's, which forwards only the WebSocket (no `/myko/mcp`, no foreign
+    // `Origin`) to myko on loopback.
+    let plain_front = if tls {
+        None
+    } else {
+        Some(PlainFront::start(bind_addr, hook_bind).await?)
+    };
+    let myko_bind = match (&tls_front, &plain_front) {
+        (Some(front), _) => front.myko,
+        (None, Some(front)) => front.myko,
+        (None, None) => bind_addr,
+    };
 
     // Pairing (MAR-24). With machines paired, running open would hand their
     // sessions to anyone, so the daemon needs to be told which way to run.
@@ -247,6 +259,12 @@ async fn main() -> Result<()> {
     let session_filter = Arc::new(daemon::liveness_filter::SessionLivenessFilter::new());
     let mut builder = MykoServer::builder()
         .with_bind_addr(myko_bind)
+        // Secret paths, fresh at each start (MAR-102): myko's loopback port is
+        // reachable from a browser on this machine, so neither its WebSocket
+        // nor its MCP endpoint sits where a page would look. The front
+        // forwards the public `/myko` to the secret.
+        .with_websocket_path(daemon::front::paths().inner_ws.clone())
+        .with_mcp_path(daemon::front::paths().inner_mcp.clone())
         .with_persister_override("Client", blackhole.clone())
         .with_persister_override("Server", blackhole.clone())
         // A wait dies with the daemon, so there's nothing to replay, and a held
@@ -377,12 +395,17 @@ async fn main() -> Result<()> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     {
         let hook_ctx = Arc::new(server.ctx());
-        let hook_inner = tls_front.as_ref().map(|front| front.take_hook_listener());
+        let hook_inner = match (&tls_front, &plain_front) {
+            (Some(front), _) => Some(Ok(front.take_hook_listener())),
+            (None, Some(front)) => front.take_hook_listener(),
+            (None, None) => None,
+        };
         tokio::spawn(async move {
             let result = match hook_inner {
-                Some(listener) => {
+                Some(Ok(listener)) => {
                     daemon::http_listener::serve_until(listener, hook_ctx, stop_rx).await
                 }
+                Some(Err(e)) => Err(e),
                 None => daemon::http_listener::run_until(hook_bind, hook_ctx, stop_rx).await,
             };
             if let Err(e) = result {
@@ -402,7 +425,11 @@ async fn main() -> Result<()> {
             front.hooks_inner,
         ),
         None => {
-            log::info!("marshal-daemon listening on ws://{bind_addr}, hooks on http://{hook_bind}");
+            let public = plain_front.as_ref().map_or(bind_addr, |f| f.public);
+            log::info!(
+                "marshal-daemon listening on ws://{public}, hooks on http://{hook_bind} \
+                 (myko on ws://{myko_bind}, loopback only)"
+            );
         }
     }
     // The sweeper starts only once myko has replayed Postgres (MAR-19, from
@@ -424,9 +451,76 @@ async fn main() -> Result<()> {
     }
     Ok(())
 }
+
+/// Plain mode's listener in front of myko (MAR-102): bound on the public
+/// address now, so a taken port stops startup, and forwarding to myko's
+/// loopback listener once it answers.
+struct PlainFront {
+    /// The public WebSocket address, as bound.
+    public: SocketAddr,
+    /// myko's loopback listener, behind `public`.
+    myko: SocketAddr,
+    /// The hook listener, bound before myko's port is picked so the pick
+    /// can't land on it. A failed bind stays non-fatal, as it always was: the
+    /// hook task logs it.
+    hook_listener: std::sync::Mutex<Option<std::io::Result<tokio::net::TcpListener>>>,
+}
+
+impl PlainFront {
+    async fn start(bind: SocketAddr, hook_bind: SocketAddr) -> Result<Self> {
+        // Bound now, so a taken port stops startup, but listening only once
+        // myko answers: until then a connection is refused, as it was when
+        // myko's own listener was the public one. Accepting early would let a
+        // client in (and a restart's supervisor call it up) before Postgres is
+        // caught up and writes are persisted.
+        let socket = if bind.is_ipv6() {
+            tokio::net::TcpSocket::new_v6()
+        } else {
+            tokio::net::TcpSocket::new_v4()
+        }?;
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        socket
+            .bind(bind)
+            .with_context(|| format!("marshal-daemon: binding {bind}"))?;
+        let public = socket.local_addr()?;
+        let hook_listener = tokio::net::TcpListener::bind(hook_bind).await;
+        // Both are held now, so a free port picked for myko is neither.
+        let myko = match std::env::var("MARSHAL_MYKO_BIND") {
+            Ok(_) => {
+                let myko = resolve_bind("MARSHAL_MYKO_BIND", DEFAULT_MYKO_BIND)?;
+                daemon::tls::require_loopback("MARSHAL_MYKO_BIND", myko)?;
+                myko
+            }
+            Err(_) => daemon::front::pick_loopback(bind.is_ipv6())
+                .context("marshal-daemon: a loopback port for myko")?,
+        };
+        tokio::spawn(async move {
+            daemon::tls::wait_for_upstream(myko).await;
+            match socket.listen(1024) {
+                Ok(listener) => daemon::front::serve_plain(listener, myko).await,
+                Err(e) => {
+                    // No public port, no daemon: exit, so the service restarts.
+                    log::error!("[front] can't listen on {public}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        });
+        Ok(Self {
+            public,
+            myko,
+            hook_listener: std::sync::Mutex::new(Some(hook_listener)),
+        })
+    }
+
+    fn take_hook_listener(&self) -> Option<std::io::Result<tokio::net::TcpListener>> {
+        self.hook_listener.lock().ok()?.take()
+    }
+}
+
 /// The TLS listeners in front of myko and the hook listener (MAR-23).
 struct TlsFront {
-    /// The public WebSocket and MCP address, as bound.
+    /// The public WebSocket address, as bound.
     public: SocketAddr,
     /// The public hook address, as bound.
     public_hooks: SocketAddr,
@@ -483,13 +577,14 @@ impl TlsFront {
         let myko_acceptor = acceptor.clone();
         tokio::spawn(async move {
             daemon::tls::wait_for_upstream(myko).await;
-            daemon::tls::serve(public_listener, myko_acceptor, myko, myko_limits).await;
+            daemon::tls::serve(public_listener, myko_acceptor, myko, myko_limits, true).await;
         });
         tokio::spawn(daemon::tls::serve(
             public_hooks_listener,
             acceptor,
             hooks_inner,
             hook_limits,
+            false,
         ));
         Ok(Self {
             public,
@@ -604,10 +699,14 @@ Options:
   -V, --version  Print the version and exit
 
 Environment:
-  MARSHAL_BIND       WebSocket and MCP listen address (default {DEFAULT_BIND})
+  MARSHAL_BIND       WebSocket listen address (default {DEFAULT_BIND}); only
+                     the WebSocket is served there, not myko's /myko/mcp
   MARSHAL_HOOK_BIND  HTTP hook listen address (default {DEFAULT_HOOK_BIND})
-  MARSHAL_MYKO_BIND  With --tls, myko's own listener behind MARSHAL_BIND;
-                     loopback only (default {DEFAULT_MYKO_BIND})
+  MARSHAL_MYKO_BIND  myko's own listener behind MARSHAL_BIND; loopback only
+                     (with --tls default {DEFAULT_MYKO_BIND}, else a free port)
+  MARSHAL_ALLOWED_ORIGINS  Browser origins let in, comma-separated (such as
+                     the console's https://host); a request with any other
+                     Origin is refused on both ports. Unset: none
   MARSHAL_ADVERTISE  The host:port paired machines dial, for pair-code
   MARSHAL_SEND_ALLOWANCE          <burst>/<per minute> a session may send; unset: no limit
   MARSHAL_MACHINE_SEND_ALLOWANCE  the same for all of one machine's sessions together
@@ -640,6 +739,10 @@ fn resolve_bind(env_var: &str, default: &str) -> Result<SocketAddr> {
 }
 
 /// MCP `ServerInfo` for the `/myko/mcp` initialize response.
+///
+/// Since MAR-102 the daemon's front doesn't serve `/myko/mcp` (unauthenticated
+/// JavaScript execution, reachable from a web page), so no client reads this
+/// through the daemon's ports; it stays for myko's builder.
 ///
 /// marshal runs on *stock* myko 4.24, whose MCP surface is `search` +
 /// `execute` (no per-op tool carries a discoverable arg schema). So this
