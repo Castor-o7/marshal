@@ -262,6 +262,14 @@ impl CommandHandler for ReadMessages {
     }
 }
 
+/// How far back an unread room broadcast still wakes a member or shows at its
+/// hooks (MAR-108). A broadcast is about now: one an hour old is stale, and
+/// every session holds a backlog of broadcasts from before broadcasts woke
+/// anyone, which the first hook after the upgrade would otherwise dump in.
+/// Older ones stay readable with an explicit `marshal://messages` read. Direct
+/// mail has no window. The daemon's hooks and the Codex bridge both use it.
+pub const ROOM_MAIL_WINDOW_MS: i64 = 60 * 60 * 1000;
+
 fn joined_before(joined_at: Option<&i64>, sent_at: i64) -> bool {
     joined_at.map(|j| *j <= sent_at).unwrap_or(false)
 }

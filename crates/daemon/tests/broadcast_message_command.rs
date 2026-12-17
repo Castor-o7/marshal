@@ -323,3 +323,89 @@ fn a_room_whose_other_members_have_all_left_has_no_one_to_broadcast_to() {
     );
     assert!(messages(&ctx).is_empty(), "nothing is stored");
 }
+
+// ── MAR-108: a broadcast wakes and reaches members like a DM ──────────────
+
+fn broadcast(ctx: &MykoServerContext, body: &str) -> marshal_entities::MessageId {
+    BroadcastMessage {
+        response_required: false,
+        to_room_id: RoomId(Arc::from("everyone")),
+        body: body.into(),
+        as_session: None,
+    }
+    .execute(cmd_ctx(ctx, Some("c-sender")))
+    .expect("broadcast ok")
+    .message_id
+}
+
+/// What a parked session's `/hook/wait` poll returns now, acked as the
+/// listener would after writing it.
+fn wait_poll(ctx: &MykoServerContext, sid: &str) -> Option<String> {
+    let outcome = daemon::hooks::poll_wait(&cmd_ctx(ctx, None), sid)?;
+    if let Some((session, ids)) = outcome.deferred_ack {
+        daemon::hooks::ack_surfaced(&Arc::new(ctx.clone()), &session, ids);
+    }
+    Some(outcome.body)
+}
+
+#[test]
+fn a_broadcast_wakes_a_parked_member_once_and_names_its_room() {
+    let ctx = setup();
+    room_with_two(&ctx);
+    assert_eq!(wait_poll(&ctx, "peer"), None, "nothing to wake on yet");
+
+    let id = broadcast(&ctx, "deploy starting");
+    let woke = wait_poll(&ctx, "peer").expect("the broadcast wakes the member");
+    assert!(woke.contains("deploy starting"), "{woke}");
+    assert!(woke.contains(id.0.as_ref()), "{woke}");
+    assert!(woke.contains(" to room everyone "), "{woke}");
+    assert_eq!(wait_poll(&ctx, "peer"), None, "acked, so it wakes once");
+}
+
+#[test]
+fn the_sender_is_not_woken_by_its_own_broadcast() {
+    let ctx = setup();
+    room_with_two(&ctx);
+    broadcast(&ctx, "deploy starting");
+    assert_eq!(wait_poll(&ctx, "sender"), None);
+}
+
+#[test]
+fn a_mentioned_member_gets_the_ping_and_not_the_broadcast_too() {
+    let ctx = setup();
+    room_with_two(&ctx);
+    // No client, so the ping isn't pushed live and waits in the inbox.
+    set_session(&ctx, &session("peer", None));
+    let nick = marshal_entities::nickname("peer");
+    let id = broadcast(&ctx, &format!("@{nick} please look"));
+    let body = wait_poll(&ctx, "peer").expect("the ping wakes the member");
+    assert!(body.contains("[@mention in"), "{body}");
+    assert!(
+        !body.contains(id.0.as_ref()),
+        "the room copy showed too: {body}"
+    );
+    assert_eq!(wait_poll(&ctx, "peer"), None);
+}
+
+#[test]
+fn a_stale_broadcast_does_not_wake_anyone() {
+    let ctx = setup();
+    room_with_two(&ctx);
+    let old = chrono::Utc::now().timestamp_millis() - daemon::hooks::ROOM_MAIL_WINDOW_MS - 1_000;
+    let m = Message {
+        response_required: false,
+        id: marshal_entities::MessageId(Arc::from(Uuid::now_v7().to_string())),
+        from_session_id: SessionId(Arc::from("sender")),
+        to_session_id: None,
+        to_room_id: Some(RoomId(Arc::from("everyone"))),
+        to_operator: None,
+        body: "an hour ago".into(),
+        sent_at: old,
+        from_kind: None,
+        from_machine: None,
+    };
+    let event = MEvent::from_item(&m, MEventType::SET, &Uuid::new_v4().to_string());
+    ctx.apply_event_batch(vec![event])
+        .expect("apply Message SET");
+    assert_eq!(wait_poll(&ctx, "peer"), None);
+}

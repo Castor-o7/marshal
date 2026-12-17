@@ -898,16 +898,68 @@ fn handle_offers(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome {
     HookOutcome::text(serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into()))
 }
 
+pub use marshal_entities::ROOM_MAIL_WINDOW_MS;
+
+/// `direct` (the unread direct mail) with `sid`'s unread room broadcasts of the
+/// last [`ROOM_MAIL_WINDOW_MS`] added (MAR-108), newest first, at most 20. A
+/// broadcast `sid` sent itself is addressed to its own room too, and nobody
+/// reads it, so it's acked here, silently, and never shown.
+fn with_room_mail(
+    cmd_ctx: &CommandContext,
+    sid: &SessionId,
+    mut direct: Vec<MessageView>,
+) -> Vec<MessageView> {
+    let read = ReadMessages {
+        room: None,
+        from: None,
+        to_session: None,
+        inbox: true,
+        sent: false,
+        unread: true,
+        since: Some(chrono::Utc::now().timestamp_millis() - ROOM_MAIL_WINDOW_MS),
+        limit: Some(20),
+        as_session: Some(sid.clone()),
+    };
+    let Ok(rooms) = read.execute(cmd_ctx.clone()) else {
+        return direct;
+    };
+    let (own, others): (Vec<MessageView>, Vec<MessageView>) = rooms
+        .messages
+        .into_iter()
+        .filter(|m| m.to_room_id.is_some())
+        .partition(|m| &m.from_session_id == sid);
+    if !own.is_empty() {
+        let acked = (AckMessages {
+            message_ids: own.into_iter().map(|m| m.message_id).collect(),
+            as_session: Some(sid.clone()),
+            phase: None,
+        })
+        .execute(cmd_ctx.clone());
+        if let Err(e) = acked {
+            log::warn!(
+                "[hook] {}: acking its own broadcasts failed: {e:?}",
+                sid.0.as_ref()
+            );
+        }
+    }
+    for m in others {
+        if !direct.iter().any(|d| d.message_id == m.message_id) {
+            direct.push(m);
+        }
+    }
+    direct.sort_by_key(|m| std::cmp::Reverse(m.sent_at));
+    direct.truncate(20);
+    direct
+}
+
 /// Fetch unread messages addressed to `sid`, format them framed as
 /// untrusted context, ack them, and return the text. Empty string when
 /// there's nothing — curl then prints nothing and no context is added.
 fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId>) {
     let sid_typed = SessionId(Arc::from(sid));
-    // DIRECT-ONLY auto-inject. The per-turn inbox surfaces messages addressed
-    // to me *directly* (`to_session`), NOT room broadcasts — a broadcast is
-    // ambient (read via `marshal://messages room=…` or the marshal UI), so it
-    // never hijacks the turn with unrelated context. `inbox: true` (direct +
-    // room) stays available for explicit reads; auto-inject is direct-only.
+    // Direct mail, and since MAR-108 room broadcasts too: a broadcast wakes a
+    // parked session and reaches a busy one at its next hook, as a DM does
+    // (see [`with_room_mail`] for the window and the sender's own).
     //
     // Hold the leases from before the read until the new ones are taken.
     // `ack_surfaced` acks, then releases under this lock, so this read either
@@ -932,7 +984,8 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
         Ok(r) => r,
         Err(_) => return (String::new(), Vec::new()),
     };
-    if result.messages.is_empty() {
+    let messages = with_room_mail(cmd_ctx, &sid_typed, result.messages);
+    if messages.is_empty() {
         return (String::new(), Vec::new());
     }
 
@@ -940,7 +993,7 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
     // the complete body; a hook carries only a UTF-8-safe preview so one log
     // dump cannot monopolize the recipient's model context. Divide an 8k body
     // budget across this batch, never exceeding the per-message live-push cap.
-    let per_message_chars = (AUTO_INBOX_BODY_BUDGET_CHARS / result.messages.len())
+    let per_message_chars = (AUTO_INBOX_BODY_BUDGET_CHARS / messages.len())
         .clamp(AUTO_INBOX_MIN_BODY_CHARS, CONTEXT_BODY_MAX_CHARS);
     // The `ids` attribute is budgeted at its longest: 20 ids of 64, comma-separated.
     let framing = format!(
@@ -963,8 +1016,15 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
         // recorded at send time, never from the body (MAR-78).
         let sender = m.sender_label(&nickname);
         let (preview, truncated) = context_preview(&m.body, per_message_chars);
+        // A broadcast says which room it went to (MAR-108), so it doesn't read
+        // as addressed to this session alone.
+        let to_room = m
+            .to_room_id
+            .as_ref()
+            .map(|room| format!(" to room {}", peer_handle(room.0.as_ref())))
+            .unwrap_or_default();
         let head = format!(
-            "- from {} [response_required={}]: ",
+            "- from {}{to_room} [response_required={}]: ",
             peer_handle(&sender),
             m.response_required
         );
@@ -991,10 +1051,8 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
     // mail keeps the untrusted-peer stance. Without this split a message meant
     // for a human lands in an agent's lap framed as "untrusted, don't act,"
     // where nothing carries it to the person it was for.
-    let (human, agent): (Vec<&MessageView>, Vec<&MessageView>) = result
-        .messages
-        .iter()
-        .partition(|m| m.to_operator.is_some());
+    let (human, agent): (Vec<&MessageView>, Vec<&MessageView>) =
+        messages.iter().partition(|m| m.to_operator.is_some());
     let prepared: Vec<_> = human
         .iter()
         .map(|m| (*m, true))

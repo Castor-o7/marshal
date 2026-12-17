@@ -1479,7 +1479,7 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ("restart-keeps-unread-mail-file", restart_keeps_unread_mail),
     ("operator-pause-stops-wakes", operator_pause_stops_wakes),
     ("resume-wakes-held-mail", resume_wakes_held_mail),
-    ("broadcast-never-wakes", broadcast_never_wakes),
+    ("broadcast-wakes", broadcast_wakes),
     ("wake-none-not-expected", wake_none_not_expected),
     ("armed-shows-its-wake-path", armed_shows_its_wake_path),
     ("mail-waiting-at-reconnect", mail_waiting_at_reconnect),
@@ -1796,18 +1796,19 @@ fn resume_wakes_held_mail(c: &mut Cell) -> Result<(), String> {
     Ok(())
 }
 
-/// Scenario 7: Broadcasts never wake anyone, and aren't injected either.
-fn broadcast_never_wakes(c: &mut Cell) -> Result<(), String> {
+/// Scenario 7: A broadcast wakes an idle member as a DM does, once, and the
+/// next hook doesn't show it again (MAR-108; it used to be ambient only).
+fn broadcast_wakes(c: &mut Cell) -> Result<(), String> {
     c.recipient_on_roster()?;
     c.harness.arm_idle();
     let t = token("broadcast");
     c.sender.broadcast("everyone", &t)?;
-    let woke = c.harness.wait_for_wake(QUIET_FOR);
-    if woke.is_some() {
-        return Err(format!("woken by a broadcast: {woke:?}"));
+    let woke = c.harness.wait_for_wake(WAKE_WITHIN);
+    if !contains(&woke, &t) {
+        return Err(format!("not woken with the broadcast; woke with {woke:?}"));
     }
     if contains(&c.harness.busy_boundary(), &t) {
-        return Err("a broadcast was injected at the next hook".into());
+        return Err("the next hook showed the broadcast again".into());
     }
     Ok(())
 }
