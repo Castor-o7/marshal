@@ -95,7 +95,12 @@ impl CommandHandler for DispatchAutoRooms {
             "everyone".to_string(),
             AutoSource::Everyone,
         )];
-        if let Some(op) = session.operator.as_ref()
+        // A short-lived sender (a `tell` from a terminal, Rally's digest) joins `everyone` only:
+        // its `op:` and `project:` rooms would be made for one send and swept once it's deleted
+        // (MAR-101: on Murph, `project:rally` and `op:joshd` came and went with every digest).
+        let transient = marshal_entities::is_transient_sender(&session);
+        if !transient
+            && let Some(op) = session.operator.as_ref()
             && !op.is_empty()
         {
             let id = format!("op:{op}");
@@ -105,7 +110,8 @@ impl CommandHandler for DispatchAutoRooms {
                 AutoSource::Operator { name: op.clone() },
             ));
         }
-        if let Some(project) = session.project.as_ref()
+        if !transient
+            && let Some(project) = session.project.as_ref()
             && !project.is_empty()
         {
             let id = format!("project:{project}");
