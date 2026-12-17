@@ -65,6 +65,7 @@ marshal-launch <adapter> <harness> [--cwd <dir>] [--name <label>] [--task <text>
                [--daemon <url>] [--timeout <secs>] [-- <adapter options>]
 marshal-launch list                    # what was launched, its adapter, and roster state
 marshal-launch stop <name|agent_id>    # ask the adapter to stop it; the row clears on exit
+marshal-launch --version               # which release this copy is (also -V)
 ```
 
 - `<harness>` is `claude` or `codex` to start (Codex through `codex-run`, for live wakes). Other

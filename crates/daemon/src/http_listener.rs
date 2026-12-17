@@ -144,6 +144,21 @@ async fn handle_conn(
         None => (target, ""),
     };
 
+    // A browser's request carries an `Origin`; a hook's (curl, the shim) has none.
+    // Only an origin `MARSHAL_ALLOWED_ORIGINS` lists gets in (MAR-102), so a web
+    // page can't drive the hook endpoints with a "simple" cross-origin POST.
+    if crate::front::check_origin(
+        &crate::front::Head::parse(&head),
+        crate::front::allowed_origins(),
+    )
+    .is_err()
+    {
+        log::warn!(
+            "[hook] refused {method} {path}: its Origin isn't allowed (MARSHAL_ALLOWED_ORIGINS)"
+        );
+        return write_response(&mut stream, 403, "forbidden").await;
+    }
+
     if method != "POST" {
         return write_response(&mut stream, 405, "method not allowed").await;
     }
