@@ -667,3 +667,7 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `MykoServer::run_with_socket(TcpSocket)`, so `run()` keeps myko#33's late `listen`.
 - [x] **MAR-22: Later: Keep windows-cross-check within its time limit.** From MUS-91. Done when: the
   job finishes under its limit on 10 consecutive fork runs.
+- [ ] **MAR-104: Later: `marshal-launch --version`.** From the 0xF triage (item 18; sparkling-pronghorn L1):
+  the installed copy couldn't say which release it was. Done when: `marshal-launch --version` (and `-V`)
+  prints `marshal-launch <crate version>`, as `marshal-daemon --version` does, with a test against the built
+  binary, and docs/agent-launcher.md lists it.
