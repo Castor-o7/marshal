@@ -198,7 +198,9 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
 
-    /// OS process id of the connecting client.
+    /// OS process id of the connecting client: the shim, not the agent. The shim is a leaf with no
+    /// children, and the agent (claude, codex) is its parent, so effort or CPU measured from this pid
+    /// reads the shim.
     pub pid: u32,
 
     /// Working directory the client launched from.
@@ -264,10 +266,13 @@ pub struct Session {
     /// Wall-clock millis since unix epoch when the session connected.
     pub connected_at: i64,
 
-    /// Wall-clock millis at the most recent shim-side activity (any
-    /// MCP tool call). Bumped by the shim's `Activity` tracker (the
-    /// same one that gates the self-update watcher's exec swap) and
-    /// flushed upstream periodically — `None` until the first push,
+    /// Wall-clock millis at the most recent MCP request the agent sent
+    /// its shim (a Marshal tool call, a resource read, a list). Shell
+    /// commands, file edits and other tools the agent runs don't reach
+    /// the shim and don't bump it, and there's no timer heartbeat, so a
+    /// busy agent can look idle here. Bumped by the shim's `Activity`
+    /// tracker (the same one that gates the self-update watcher's exec
+    /// swap) and flushed upstream periodically — `None` until the first push,
     /// then a sliding timestamp the roster surfaces uses to compute
     /// "did this peer do anything in the last N seconds?". Stale =
     /// candidate for the stuck-session visualization.
@@ -275,8 +280,10 @@ pub struct Session {
     #[myko_setter]
     pub last_activity_at: Option<i64>,
 
-    /// Name of the most recent MCP tool the shim served (e.g.
-    /// "send_message", "set_status"). Captures only the tool name —
+    /// Name of the most recent Marshal MCP tool the shim served (e.g.
+    /// "send_message", "set_status"): only Marshal's own tools, never the
+    /// agent's shell or editor tools, so it isn't what the agent last
+    /// did. Captures only the tool name —
     /// no arguments, no payloads — so the roster can show "this peer
     /// last called X 3s ago" without leaking message content. Pair
     /// with `last_tool_at` for staleness reasoning.
@@ -285,12 +292,11 @@ pub struct Session {
     pub last_tool: Option<String>,
 
     /// Wall-clock millis when `last_tool` was served. Distinct from
-    /// `last_activity_at` because activity covers all shim traffic
-    /// (notifications, periodic heartbeats, anything the dispatcher
-    /// touches) while this is the timestamp of the last *named* MCP
-    /// tool call. They typically agree, but a session that only
-    /// receives notifications and never calls a tool will have a
-    /// fresh `last_activity_at` and a stale `last_tool_at`.
+    /// `last_activity_at`, which every MCP request from the agent bumps
+    /// (resource reads and lists too), while this is the timestamp of the
+    /// last *named* tool call. They typically agree, but a session that
+    /// reads resources and never calls a tool has a fresh
+    /// `last_activity_at` and a stale `last_tool_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[myko_setter]
     pub last_tool_at: Option<i64>,
