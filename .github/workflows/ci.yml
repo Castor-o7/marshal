@@ -66,7 +66,16 @@ jobs:
       - run: npm ci --prefix plugins/marshal-prime-agent --workspaces=false --ignore-scripts
       - run: cargo flux run check
       - run: cargo flux run lint
-      - run: cargo flux run test
+      # MAR-100: the tests run under cargo-nextest, which runs the test binaries
+      # in parallel; `cargo flux run test` ran its 66 binaries one after another
+      # (on Murph with 4 jobs: 156 s -> 65 s, the same 632 passed / 8 ignored).
+      # Every workspace crate opts into flux's `test` task, so --workspace is
+      # the same set. nextest skips doctests, so they run on their own.
+      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2
+        with:
+          tool: cargo-nextest@0.9.154
+      - run: cargo nextest run --workspace --no-fail-fast
+      - run: cargo test --workspace --doc
       - name: Test native embedding-agent registration and reconnect
         run: |
           cargo build -p marshal-daemon -p marshal-shim --bins
