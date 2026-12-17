@@ -259,6 +259,12 @@ async fn main() -> Result<()> {
     let session_filter = Arc::new(daemon::liveness_filter::SessionLivenessFilter::new());
     let mut builder = MykoServer::builder()
         .with_bind_addr(myko_bind)
+        // Secret paths, fresh at each start (MAR-102): myko's loopback port is
+        // reachable from a browser on this machine, so neither its WebSocket
+        // nor its MCP endpoint sits where a page would look. The front
+        // forwards the public `/myko` to the secret.
+        .with_websocket_path(daemon::front::paths().inner_ws.clone())
+        .with_mcp_path(daemon::front::paths().inner_mcp.clone())
         .with_persister_override("Client", blackhole.clone())
         .with_persister_override("Server", blackhole.clone())
         // A wait dies with the daemon, so there's nothing to replay, and a held
@@ -552,15 +558,14 @@ impl TlsFront {
         let myko_acceptor = acceptor.clone();
         tokio::spawn(async move {
             daemon::tls::wait_for_upstream(myko).await;
-            let gate = Some(std::sync::Arc::from(daemon::front::myko_ws_path()));
-            daemon::tls::serve(public_listener, myko_acceptor, myko, myko_limits, gate).await;
+            daemon::tls::serve(public_listener, myko_acceptor, myko, myko_limits, true).await;
         });
         tokio::spawn(daemon::tls::serve(
             public_hooks_listener,
             acceptor,
             hooks_inner,
             hook_limits,
-            None,
+            false,
         ));
         Ok(Self {
             public,

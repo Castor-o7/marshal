@@ -123,14 +123,14 @@ pub fn acceptor(identity: &Identity) -> io::Result<TlsAcceptor> {
 /// Accept TLS on `listener` and forward each connection to `upstream`, the real
 /// listener on loopback, copying bytes both ways until either side closes.
 /// Runs forever. A failed handshake or an unreachable upstream ends only that
-/// connection. With `gate` (myko's WebSocket path), each connection passes
+/// connection. With `gate` (myko's listener), each connection passes
 /// [`crate::front`]'s check first (MAR-102); the hook listener checks its own.
 pub async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     upstream: SocketAddr,
     limits: Option<Arc<crate::limits::ConnLimits>>,
-    gate: Option<Arc<str>>,
+    gate: bool,
 ) {
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -156,10 +156,9 @@ pub async fn serve(
             None => None,
         };
         let acceptor = acceptor.clone();
-        let gate = gate.clone();
         tokio::spawn(async move {
             let _place = guard;
-            if let Err(e) = forward(tcp, peer, acceptor, upstream, gate.as_deref()).await {
+            if let Err(e) = forward(tcp, peer, acceptor, upstream, gate).await {
                 log::debug!("[tls] connection from {peer} ended: {e}");
             }
         });
@@ -171,14 +170,14 @@ async fn forward(
     peer: SocketAddr,
     acceptor: TlsAcceptor,
     upstream: SocketAddr,
-    gate: Option<&str>,
+    gate: bool,
 ) -> io::Result<()> {
     let _ = tcp.set_nodelay(true);
     let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
-    if let Some(ws_path) = gate {
-        return crate::front::gate_and_forward(tls, peer, upstream, ws_path).await;
+    if gate {
+        return crate::front::gate_and_forward(tls, peer, upstream).await;
     }
     let mut inner = TcpStream::connect(upstream).await?;
     let _ = inner.set_nodelay(true);

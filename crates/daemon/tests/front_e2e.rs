@@ -12,7 +12,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 struct Daemon {
     child: Child,
-    _state: tempfile::TempDir,
+    state: tempfile::TempDir,
     public: SocketAddr,
     hooks: SocketAddr,
 }
@@ -100,12 +100,12 @@ fn start(env: &[(&str, &str)]) -> Daemon {
             .env_remove("MARSHAL_MYKO_BIND")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(state.path().join("daemon.log")).unwrap())
             .spawn()
             .expect("spawn marshal-daemon");
         let mut daemon = Daemon {
             child,
-            _state: state,
+            state,
             public,
             hooks,
         };
@@ -188,4 +188,36 @@ fn an_origin_the_operator_lists_gets_the_websocket_and_no_more() {
         MCP_EXECUTE,
     );
     assert_eq!(code, 404);
+}
+
+impl Daemon {
+    /// myko's own loopback address, behind the front, from the startup line.
+    fn myko(&self) -> SocketAddr {
+        let log = std::fs::read_to_string(self.state.path().join("daemon.log")).unwrap();
+        let rest = log
+            .split("(myko on ws://")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no myko address in the log:\n{log}"));
+        rest.split([',', ' ']).next().unwrap().parse().unwrap()
+    }
+}
+
+#[test]
+fn myko_s_own_port_serves_nothing_at_the_known_paths() {
+    // A page on this machine can scan loopback ports, so myko's port behind
+    // the front must answer neither /myko nor /myko/mcp: its paths are secrets
+    // made at each start.
+    let d = start(&[]);
+    let myko = d.myko();
+    assert_ne!(myko, d.public);
+    assert_eq!(request(myko, &ws_upgrade(None), "").0, 404);
+    let (code, reply) = request(
+        myko,
+        "POST /myko/mcp HTTP/1.1\r\nContent-Type: text/plain",
+        MCP_EXECUTE,
+    );
+    assert_eq!(code, 404, "{reply}");
+    assert!(!reply.contains("EXECUTED"), "{reply}");
+    // Through the front, the WebSocket still works.
+    assert_eq!(request(d.public, &ws_upgrade(None), "").0, 101);
 }

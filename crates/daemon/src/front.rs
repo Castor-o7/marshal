@@ -14,6 +14,13 @@
 //! WebSocket frames, so no second HTTP request can follow on it. The hook
 //! listener (the daemon's own) applies the same `Origin` rule itself.
 //!
+//! myko itself listens on loopback behind the front, but a page in a browser on
+//! the same machine can scan loopback ports with WebSockets. So myko's own
+//! paths are secrets made fresh at each start ([`paths`]): its WebSocket is
+//! not at `/myko` and its MCP endpoint at no path anyone knows. The front
+//! rewrites `/myko` to the secret when it forwards; a direct connection to
+//! myko's port on `/myko` or `/myko/mcp` finds nothing (404).
+//!
 //! The `Origin` rule: a request with no `Origin` is from a program (the shim,
 //! Rally, curl), since browsers send one on every WebSocket upgrade and every
 //! POST. A request with an `Origin` passes only if `MARSHAL_ALLOWED_ORIGINS`
@@ -23,7 +30,7 @@
 //! match.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -162,9 +169,46 @@ pub fn check_myko(head: &Head<'_>, ws_path: &str, allowed: &[String]) -> Result<
     }
 }
 
-/// myko's WebSocket path, as myko itself reads it (`MYKO_WS_PATH`, default `/myko`).
-pub fn myko_ws_path() -> String {
-    std::env::var("MYKO_WS_PATH").unwrap_or_else(|_| "/myko".into())
+/// The public WebSocket path clients dial (`MYKO_WS_PATH`, default `/myko`),
+/// and the secret paths myko itself serves on behind the front.
+pub struct Paths {
+    /// What clients ask for, and the only path the front forwards.
+    pub public_ws: String,
+    /// myko's WebSocket path: the front rewrites `public_ws` to this.
+    pub inner_ws: String,
+    /// myko's MCP path: nothing forwards to it, and nobody knows it.
+    pub inner_mcp: String,
+}
+
+/// This process's [`Paths`], made once per start.
+pub fn paths() -> &'static Paths {
+    static PATHS: OnceLock<Paths> = OnceLock::new();
+    PATHS.get_or_init(|| Paths {
+        public_ws: std::env::var("MYKO_WS_PATH").unwrap_or_else(|_| "/myko".into()),
+        inner_ws: format!("/{}", uuid::Uuid::new_v4().simple()),
+        inner_mcp: format!("/{}", uuid::Uuid::new_v4().simple()),
+    })
+}
+
+/// `buf`'s request line with its target's path `public` replaced by `inner`,
+/// the query kept; the rest of `buf` as it was. Only called on a head that
+/// passed [`check_myko`], whose path is `public`.
+fn rewrite_target(buf: &[u8], public: &str, inner: &str) -> Vec<u8> {
+    let line_end = buf
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(buf.len());
+    let line = String::from_utf8_lossy(&buf[..line_end]);
+    let mut parts = line.splitn(3, ' ');
+    let (method, target, version) = (
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+    );
+    let rest = target.strip_prefix(public).unwrap_or("");
+    let mut out = format!("{method} {inner}{rest} {version}").into_bytes();
+    out.extend_from_slice(&buf[line_end..]);
+    out
 }
 
 /// Read up to and including the blank line ending the request head, and
@@ -198,8 +242,9 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
     mut client: S,
     peer: SocketAddr,
     upstream: SocketAddr,
-    ws_path: &str,
 ) -> std::io::Result<()> {
+    let paths = paths();
+    let ws_path = paths.public_ws.as_str();
     let Some((buf, end)) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no request head"))??
@@ -231,7 +276,9 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let mut inner = TcpStream::connect(upstream).await?;
     let _ = inner.set_nodelay(true);
-    inner.write_all(&buf).await?;
+    inner
+        .write_all(&rewrite_target(&buf, ws_path, &paths.inner_ws))
+        .await?;
     tokio::io::copy_bidirectional(&mut client, &mut inner).await?;
     Ok(())
 }
@@ -239,7 +286,6 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
 /// Plain mode's front: accept on `listener`, gate each connection, forward to
 /// myko on `upstream`. Runs forever.
 pub async fn serve_plain(listener: TcpListener, upstream: SocketAddr) {
-    let ws_path: Arc<str> = Arc::from(myko_ws_path());
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -250,9 +296,8 @@ pub async fn serve_plain(listener: TcpListener, upstream: SocketAddr) {
             }
         };
         let _ = tcp.set_nodelay(true);
-        let ws_path = ws_path.clone();
         tokio::spawn(async move {
-            if let Err(e) = gate_and_forward(tcp, peer, upstream, &ws_path).await {
+            if let Err(e) = gate_and_forward(tcp, peer, upstream).await {
                 log::debug!("[front] connection from {peer} ended: {e}");
             }
         });
@@ -327,6 +372,27 @@ mod tests {
                 "{head:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_forwarded_head_names_the_secret_path_and_keeps_the_rest() {
+        let head = b"GET /myko?token=1 HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\nleftover";
+        let out = rewrite_target(head, "/myko", "/abc123");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "GET /abc123?token=1 HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\nleftover"
+        );
+    }
+
+    #[test]
+    fn the_secret_paths_are_myko_valid_and_differ() {
+        let p = paths();
+        for path in [&p.inner_ws, &p.inner_mcp] {
+            assert!(path.starts_with('/') && path.len() == 33, "{path}");
+            assert!(path[1..].chars().all(|c| c.is_ascii_hexdigit()), "{path}");
+        }
+        assert_ne!(p.inner_ws, p.inner_mcp);
+        assert_ne!(p.inner_ws, p.public_ws);
     }
 
     #[test]
