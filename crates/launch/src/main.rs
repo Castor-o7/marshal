@@ -11,7 +11,8 @@ const USAGE: &str =
     "usage: marshal-launch <adapter> <claude|codex> [--cwd <dir>] [--name <label>] \
 [--task <text>] [--daemon <url>] [--timeout <secs>] [--no-check] [-- <adapter options>]
        marshal-launch list [--daemon <url>]
-       marshal-launch stop <name|agent_id>";
+       marshal-launch stop <name|agent_id>
+       marshal-launch --version";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -239,6 +240,11 @@ fn stop(key: &str) -> Result<()> {
 
 fn dispatch(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
+        // The daemon's form, so an installed copy says which release it is (0xF triage 18).
+        Some("-V" | "--version") if args.len() == 1 => {
+            println!("marshal-launch {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("list") => match &args[1..] {
             [] => list(None),
             [flag, url] if flag == "--daemon" => list(Some(url.clone())),
@@ -266,6 +272,15 @@ mod tests {
 
     fn v(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn version_is_a_command_of_its_own() {
+        for flag in ["--version", "-V"] {
+            assert!(dispatch(&v(&[flag])).is_ok());
+        }
+        // Not taken as an adapter called --version, nor with anything after it.
+        assert!(dispatch(&v(&["--version", "extra"])).is_err());
     }
 
     #[test]
