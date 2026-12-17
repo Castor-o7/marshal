@@ -622,7 +622,8 @@ Environment:
                      $XDG_STATE_HOME/marshal, else ~/.local/state/marshal)
   MARSHAL_FORGET_HOLD_SECS  How long `forget` refuses a session's hooks
                      (default 600)
-  RUST_LOG           Log filter (default info)
+  RUST_LOG           Log filter (default info, with myko's per-window stats
+                     and connection lines at warn)
 ",
         version = env!("CARGO_PKG_VERSION"),
     )
@@ -847,12 +848,29 @@ fn usage_error(what: &str) -> i32 {
     2
 }
 
+/// The log filter when `RUST_LOG` is unset (MAR-100): `info`, except myko's
+/// per-window statistics and per-connection lines, which are noise at info.
+/// Each keeps its warnings and errors. Under myko 6.15 these ran at about 10,000
+/// lines an hour on Murph (`ws_timing` alone at about 9,600).
+const DEFAULT_LOG_FILTER: &str = "info,\
+myko_server::ws_timing=warn,\
+myko_server::ws_handler=warn,\
+myko_server::mem_probe=warn,\
+myko::server::report_cache_stats=warn,\
+myko::search::search_stats=warn";
+
+/// One subscriber for both the daemon's `log` lines and myko's `tracing`
+/// events. With env_logger alone, myko's `tracing` events (its warnings and
+/// errors included) reached nothing: no subscriber was installed (MAR-100).
+/// `RUST_LOG`, when set, replaces the default filter entirely.
 fn init_logging() {
-    let mut b = env_logger::Builder::from_default_env();
-    if std::env::var("RUST_LOG").is_err() {
-        b.filter_level(log::LevelFilter::Info);
-    }
-    b.init();
+    use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer().with_ansi(false).with_writer(std::io::stderr))
+        .init();
 }
 
 /// `marshal-daemon forget <target>`: ask the running daemon to forget a session
@@ -892,4 +910,27 @@ fn forget(target: &str) -> i32 {
         controls::forget_hold().as_secs() / 60
     );
     3
+}
+
+#[cfg(test)]
+mod logging_tests {
+    use super::DEFAULT_LOG_FILTER;
+
+    #[test]
+    fn the_default_filter_parses_and_quiets_only_myko_stats() {
+        let filter = tracing_subscriber::EnvFilter::try_new(DEFAULT_LOG_FILTER)
+            .expect("DEFAULT_LOG_FILTER parses");
+        let text = filter.to_string();
+        for quiet in [
+            "myko_server::ws_timing=warn",
+            "myko_server::ws_handler=warn",
+            "myko_server::mem_probe=warn",
+            "myko::server::report_cache_stats=warn",
+            "myko::search::search_stats=warn",
+        ] {
+            assert!(text.contains(quiet), "{quiet} missing from {text}");
+        }
+        // EnvFilter prints its directives in its own order, so look for the bare level.
+        assert!(text.split(',').any(|d| d == "info"), "{text}");
+    }
 }

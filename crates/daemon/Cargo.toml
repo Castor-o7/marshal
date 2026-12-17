@@ -21,7 +21,11 @@ tasks = ["check", "build", "test", "lint", "publish"]
 [dependencies]
 anyhow = { workspace = true }
 log = { workspace = true }
-env_logger = { workspace = true }
+# Logging (MAR-100): one tracing subscriber for the daemon's own `log` lines and
+# myko's `tracing` events, which env_logger alone dropped. Same versions as the
+# lockfile already carries through myko-telemetry.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std", "tracing-log"] }
 serde_json = "1"
 tokio = { workspace = true }
 myko = { workspace = true }
@@ -56,6 +60,7 @@ futures-util = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+env_logger = { workspace = true }
 serde_json = "1"
 chrono = { workspace = true }
 tempfile = "3"
