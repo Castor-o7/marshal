@@ -123,12 +123,14 @@ pub fn acceptor(identity: &Identity) -> io::Result<TlsAcceptor> {
 /// Accept TLS on `listener` and forward each connection to `upstream`, the real
 /// listener on loopback, copying bytes both ways until either side closes.
 /// Runs forever. A failed handshake or an unreachable upstream ends only that
-/// connection.
+/// connection. With `gate` (myko's WebSocket path), each connection passes
+/// [`crate::front`]'s check first (MAR-102); the hook listener checks its own.
 pub async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     upstream: SocketAddr,
     limits: Option<Arc<crate::limits::ConnLimits>>,
+    gate: Option<Arc<str>>,
 ) {
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -154,27 +156,37 @@ pub async fn serve(
             None => None,
         };
         let acceptor = acceptor.clone();
+        let gate = gate.clone();
         tokio::spawn(async move {
             let _place = guard;
-            if let Err(e) = forward(tcp, acceptor, upstream).await {
+            if let Err(e) = forward(tcp, peer, acceptor, upstream, gate.as_deref()).await {
                 log::debug!("[tls] connection from {peer} ended: {e}");
             }
         });
     }
 }
 
-async fn forward(tcp: TcpStream, acceptor: TlsAcceptor, upstream: SocketAddr) -> io::Result<()> {
+async fn forward(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    upstream: SocketAddr,
+    gate: Option<&str>,
+) -> io::Result<()> {
     let _ = tcp.set_nodelay(true);
     let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
+    if let Some(ws_path) = gate {
+        return crate::front::gate_and_forward(tls, peer, upstream, ws_path).await;
+    }
     let mut inner = TcpStream::connect(upstream).await?;
     let _ = inner.set_nodelay(true);
     tokio::io::copy_bidirectional(&mut tls, &mut inner).await?;
     Ok(())
 }
 
-/// Refuse an internal address that isn't loopback: behind TLS, the plain
+/// Refuse an internal address that isn't loopback: behind TLS or the front, the plain
 /// listeners must not be reachable from the network. Port 0 is refused too:
 /// myko binds that port itself and doesn't say which it got, so the TLS
 /// listener could never find it.
@@ -182,13 +194,13 @@ pub fn require_loopback(name: &str, addr: SocketAddr) -> io::Result<()> {
     if !addr.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{name} must be a loopback address with --tls, got {addr}"),
+            format!("{name} must be a loopback address, got {addr}"),
         ));
     }
     if addr.port() == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{name} needs a fixed port with --tls, not 0: myko binds it itself"),
+            format!("{name} needs a fixed port, not 0: myko binds it itself"),
         ));
     }
     Ok(())

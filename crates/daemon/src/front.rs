@@ -1,0 +1,340 @@
+//! What may reach the daemon's ports (MAR-102).
+//!
+//! myko serves more than the WebSocket on its port: an MCP endpoint
+//! (`/myko/mcp`) whose `execute` tool runs submitted JavaScript, with no
+//! credential in plain mode. And neither port looked at `Origin`, so a web page
+//! in the operator's browser could open `ws://127.0.0.1:6155/myko` (browsers
+//! apply no CORS to WebSockets) or POST a "simple" request (`text/plain`, no
+//! preflight) to `/myko/mcp` or a hook endpoint, and it ran.
+//!
+//! So the daemon puts this front before myko's listener, in plain mode and
+//! behind TLS alike. It reads the request head and forwards only a WebSocket
+//! upgrade on myko's WebSocket path; everything else, `/myko/mcp` included, is
+//! a 404, and the connection closes. Once upgraded, the connection is
+//! WebSocket frames, so no second HTTP request can follow on it. The hook
+//! listener (the daemon's own) applies the same `Origin` rule itself.
+//!
+//! The `Origin` rule: a request with no `Origin` is from a program (the shim,
+//! Rally, curl), since browsers send one on every WebSocket upgrade and every
+//! POST. A request with an `Origin` passes only if `MARSHAL_ALLOWED_ORIGINS`
+//! (comma-separated, such as `https://marshal-01.lucid.host`) lists it, for the
+//! browser console in `crates/ui`. Matching `Origin` against `Host` isn't
+//! enough: under DNS rebinding a hostile name pointed at 127.0.0.1 makes them
+//! match.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// The browser origins allowed in, comma-separated. Unset: none.
+pub const ALLOWED_ORIGINS_ENV: &str = "MARSHAL_ALLOWED_ORIGINS";
+
+/// The longest request head the front reads before refusing.
+const MAX_HEAD: usize = 16 * 1024;
+
+/// How long a client has to send its request head.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The origins `MARSHAL_ALLOWED_ORIGINS` lists, read once.
+pub fn allowed_origins() -> &'static [String] {
+    static ALLOWED: OnceLock<Vec<String>> = OnceLock::new();
+    ALLOWED.get_or_init(|| parse_origins(&std::env::var(ALLOWED_ORIGINS_ENV).unwrap_or_default()))
+}
+
+/// `MARSHAL_ALLOWED_ORIGINS`'s entries, normalised as [`normalise_origin`] does.
+pub fn parse_origins(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(normalise_origin)
+        .filter(|o| !o.is_empty())
+        .collect()
+}
+
+fn normalise_origin(origin: &str) -> String {
+    origin.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Whether a request with this `Origin` header (`None`: none sent) may pass.
+pub fn origin_allowed(origin: Option<&str>, allowed: &[String]) -> bool {
+    match origin {
+        None => true,
+        Some(origin) => {
+            let origin = normalise_origin(origin);
+            origin != "null" && allowed.contains(&origin)
+        }
+    }
+}
+
+/// A request head's method, target and headers.
+pub struct Head<'a> {
+    pub method: &'a str,
+    pub target: &'a str,
+    headers: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Head<'a> {
+    /// Parse the text before the blank line. Lenient: a malformed head yields
+    /// empty fields, which every check then refuses.
+    pub fn parse(head: &'a str) -> Self {
+        let mut lines = head.split("\r\n");
+        let mut request = lines.next().unwrap_or("").split_whitespace();
+        let method = request.next().unwrap_or("");
+        let target = request.next().unwrap_or("");
+        let headers = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim(), v.trim()))
+            .collect();
+        Self {
+            method,
+            target,
+            headers,
+        }
+    }
+
+    /// The first value of `name`, case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&'a str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// Every value of `name`: a client may repeat a header, and a second
+    /// `Origin` mustn't slip past a check of the first.
+    fn headers_named<'s>(&'s self, name: &'s str) -> impl Iterator<Item = &'a str> + 's {
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// The target's path, without its query.
+    pub fn path(&self) -> &'a str {
+        self.target.split_once('?').map_or(self.target, |(p, _)| p)
+    }
+}
+
+/// Why the front turned a request away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// An `Origin` not on the list: 403.
+    Origin,
+    /// Anything but a WebSocket upgrade on myko's path, `/myko/mcp` included: 404.
+    NotServed,
+}
+
+impl Refusal {
+    fn status(self) -> (u16, &'static str) {
+        match self {
+            Self::Origin => (403, "Forbidden"),
+            Self::NotServed => (404, "Not Found"),
+        }
+    }
+}
+
+/// The `Origin` check alone, as the hook listener applies it: every `Origin`
+/// header the request carries must pass.
+pub fn check_origin(head: &Head<'_>, allowed: &[String]) -> Result<(), Refusal> {
+    let mut origins = head.headers_named("origin").peekable();
+    if origins.peek().is_none() {
+        return Ok(());
+    }
+    if origins.all(|o| origin_allowed(Some(o), allowed)) {
+        Ok(())
+    } else {
+        Err(Refusal::Origin)
+    }
+}
+
+/// What the myko port forwards: a `GET` WebSocket upgrade on `ws_path`, from no
+/// `Origin` or an allowed one.
+pub fn check_myko(head: &Head<'_>, ws_path: &str, allowed: &[String]) -> Result<(), Refusal> {
+    check_origin(head, allowed)?;
+    let upgrade = head
+        .header("upgrade")
+        .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+    if head.method == "GET" && head.path() == ws_path && upgrade {
+        Ok(())
+    } else {
+        Err(Refusal::NotServed)
+    }
+}
+
+/// myko's WebSocket path, as myko itself reads it (`MYKO_WS_PATH`, default `/myko`).
+pub fn myko_ws_path() -> String {
+    std::env::var("MYKO_WS_PATH").unwrap_or_else(|_| "/myko".into())
+}
+
+/// Read up to and including the blank line ending the request head, and
+/// whatever came with it. `Ok(None)`: the client closed first.
+async fn read_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> std::io::Result<Option<(Vec<u8>, usize)>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok(Some((buf, end)));
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request head too long",
+            ));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Check one connection's request head and, if it passes, forward the
+/// connection to myko at `upstream`; otherwise answer and close.
+pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
+    peer: SocketAddr,
+    upstream: SocketAddr,
+    ws_path: &str,
+) -> std::io::Result<()> {
+    let Some((buf, end)) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no request head"))??
+    else {
+        return Ok(());
+    };
+    let text = String::from_utf8_lossy(&buf[..end]);
+    let head = Head::parse(&text);
+    if let Err(refusal) = check_myko(&head, ws_path, allowed_origins()) {
+        match refusal {
+            Refusal::Origin => log::warn!(
+                "[front] refused {} {} from {peer}: Origin {:?} isn't allowed (MARSHAL_ALLOWED_ORIGINS)",
+                head.method,
+                head.path(),
+                head.header("origin").unwrap_or("")
+            ),
+            Refusal::NotServed => log::info!(
+                "[front] refused {} {} from {peer}: only the WebSocket on {ws_path} is served",
+                head.method,
+                head.path()
+            ),
+        }
+        let (code, reason) = refusal.status();
+        let reply =
+            format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        client.write_all(reply.as_bytes()).await?;
+        let _ = client.shutdown().await;
+        return Ok(());
+    }
+    let mut inner = TcpStream::connect(upstream).await?;
+    let _ = inner.set_nodelay(true);
+    inner.write_all(&buf).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut inner).await?;
+    Ok(())
+}
+
+/// Plain mode's front: accept on `listener`, gate each connection, forward to
+/// myko on `upstream`. Runs forever.
+pub async fn serve_plain(listener: TcpListener, upstream: SocketAddr) {
+    let ws_path: Arc<str> = Arc::from(myko_ws_path());
+    loop {
+        let (tcp, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                log::warn!("[front] accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let ws_path = ws_path.clone();
+        tokio::spawn(async move {
+            if let Err(e) = gate_and_forward(tcp, peer, upstream, &ws_path).await {
+                log::debug!("[front] connection from {peer} ended: {e}");
+            }
+        });
+    }
+}
+
+/// A free loopback port for myko behind the front, when `MARSHAL_MYKO_BIND`
+/// doesn't name one. myko binds it itself, so another program could take it
+/// in between; startup then fails and the service restarts.
+pub fn pick_loopback(ipv6: bool) -> std::io::Result<SocketAddr> {
+    let any = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" };
+    std::net::TcpListener::bind(any)?.local_addr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WS: &str =
+        "GET /myko HTTP/1.1\r\nHost: 127.0.0.1:6155\r\nUpgrade: websocket\r\nConnection: Upgrade";
+
+    fn allowed() -> Vec<String> {
+        parse_origins(" https://Marshal-01.lucid.host/ , ")
+    }
+
+    #[test]
+    fn a_program_s_websocket_upgrade_passes() {
+        assert_eq!(check_myko(&Head::parse(WS), "/myko", &[]), Ok(()));
+        let with_query = WS.replace("/myko ", "/myko?x=1 ");
+        assert_eq!(check_myko(&Head::parse(&with_query), "/myko", &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_foreign_origin_is_refused_and_a_listed_one_passes() {
+        let evil = format!("{WS}\r\nOrigin: https://evil.example");
+        assert_eq!(
+            check_myko(&Head::parse(&evil), "/myko", &allowed()),
+            Err(Refusal::Origin)
+        );
+        let null = format!("{WS}\r\nOrigin: null");
+        assert_eq!(
+            check_myko(&Head::parse(&null), "/myko", &allowed()),
+            Err(Refusal::Origin)
+        );
+        let listed = format!("{WS}\r\norigin: https://marshal-01.lucid.host");
+        assert_eq!(
+            check_myko(&Head::parse(&listed), "/myko", &allowed()),
+            Ok(())
+        );
+        // A second Origin can't hide behind an allowed first one.
+        let twice = format!("{listed}\r\nOrigin: https://evil.example");
+        assert_eq!(
+            check_myko(&Head::parse(&twice), "/myko", &allowed()),
+            Err(Refusal::Origin)
+        );
+    }
+
+    #[test]
+    fn mcp_and_every_other_request_is_not_served() {
+        for head in [
+            "POST /myko/mcp HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain",
+            "GET /myko/mcp HTTP/1.1\r\nHost: x\r\nUpgrade: websocket",
+            "GET /myko HTTP/1.1\r\nHost: x",
+            "POST /myko HTTP/1.1\r\nHost: x\r\nUpgrade: websocket",
+            "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket",
+            "OPTIONS /myko/mcp HTTP/1.1\r\nHost: x",
+            "",
+        ] {
+            assert_eq!(
+                check_myko(&Head::parse(head), "/myko", &[]),
+                Err(Refusal::NotServed),
+                "{head:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hook_check_is_the_origin_rule_alone() {
+        let plain = Head::parse("POST /hook/wait HTTP/1.1\r\nHost: x");
+        assert_eq!(check_origin(&plain, &[]), Ok(()));
+        let evil =
+            Head::parse("POST /hook/wait HTTP/1.1\r\nHost: x\r\nOrigin: http://localhost:3000");
+        assert_eq!(check_origin(&evil, &[]), Err(Refusal::Origin));
+    }
+}
