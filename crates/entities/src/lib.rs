@@ -27,6 +27,7 @@ mod nickname;
 mod notify;
 /// Fork only (MAR-24): pairing codes and token hashes, shared by the daemon and the shim.
 pub mod pairing;
+mod rally_rooms;
 /// Fork only (MAR-88): send allowances, off unless the daemon installs them.
 pub mod rate;
 mod read_messages;
@@ -50,6 +51,7 @@ pub use message_offer::*;
 pub use message_read::*;
 pub use nickname::*;
 pub use notify::*;
+pub use rally_rooms::*;
 pub use read_messages::*;
 pub use room::*;
 pub use room_member::*;
@@ -86,6 +88,8 @@ myko::register_typegen_type!(
     FailedRecipient,
     JoinRoomResult,
     LeaveRoomResult,
+    SetRoomMembersResult,
+    CloseRoomResult,
     AckMessagesResult,
     ReadMessagesResult,
     MessageView,
