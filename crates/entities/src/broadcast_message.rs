@@ -187,16 +187,15 @@ impl CommandHandler for BroadcastMessage {
                 continue;
             };
 
-            // AMBIENT delivery — a broadcast is NOT real-time-pushed. Unlike a
-            // direct message (which auto-injects into the recipient's turn), a
-            // room broadcast is persisted + addressed to the room and surfaced
-            // ambiently (the marshal UI's room view + an explicit
-            // `marshal://messages room=…` read) — never blasted into every
-            // member's active context. This is the fix for broadcasts hijacking
-            // whole workspaces with unrelated context. `delivered` here means
-            // "on the roster + will see it in the room", not "live-pushed".
-            // (@mention-driven per-recipient push is the planned opt-in escape
-            // hatch; until then, use a direct message when you need eyes-now.)
+            // No live push. Since MAR-108 a broadcast to an op:, project: or
+            // ad-hoc room reaches each member through
+            // the same pull as a direct message: the daemon's hooks show it at the
+            // member's next hook and a parked member's wait wakes on it (Codex's
+            // bridge too), labelled with its room and only within
+            // `ROOM_MAIL_WINDOW_MS`. `everyone` stays ambient (`room_wakes`):
+            // upstream #47 made broadcasts ambient because pushing them hijacked
+            // whole workspaces, and every session is in `everyone`.
+            // `delivered` means "on the roster, and will get it at its next hook".
             let _ = client_id;
             delivered.push(DeliveredRecipient {
                 session_id: recipient.id.clone(),
@@ -286,6 +285,21 @@ impl CommandHandler for BroadcastMessage {
                     }) {
                         log::warn!("[broadcast] mention inbox dedup write failed: {e:?}");
                     }
+                }
+            }
+            // MAR-108: a broadcast now wakes and reaches its room's members like
+            // a DM, so a member who got this ping would see the same words twice.
+            // The ping (with its room context, and its live push) stands; the
+            // broadcast is marked read for that member.
+            if recipient_ids.contains(&target.id) {
+                let read_id = MessageRead::make_id(msg.id.0.as_ref(), target.id.0.as_ref());
+                if let Err(e) = ctx.emit_set(&MessageRead {
+                    id: MessageReadId(Arc::from(read_id.as_str())),
+                    message_id: msg.id.clone(),
+                    session_id: target.id.clone(),
+                    read_at: now,
+                }) {
+                    log::warn!("[broadcast] mention dedup write failed: {e:?}");
                 }
             }
             mentioned.push(target.id.clone());

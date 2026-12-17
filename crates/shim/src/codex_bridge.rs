@@ -16,11 +16,12 @@
 //! in CODEX_HOME/remote-control, or uses MARSHAL_CODEX_APP_SERVER_CONNECTION_FILE
 //! when explicitly set. Unmanaged homes use an isolated server for the TUI.
 //!
-//! The bridge watches marshal's durable message/read views. When a direct
-//! unread message targets a hook-owned session on this host, it asks the local
+//! The bridge watches marshal's durable message/read views. When unread mail
+//! targets a hook-owned session on this host (a direct message, or since
+//! MAR-108 a recent broadcast to one of its rooms other than `everyone`), it asks the local
 //! app-server to start that thread. The existing `UserPromptSubmit` hook then
 //! injects and acknowledges the `<marshal_inbox>` block before the model runs.
-//! Room broadcasts remain ambient, and a failed wake leaves the message unread.
+//! A failed wake leaves the message unread.
 //! On Unix, per-TUI bridges attached to the shared app-server elect one
 //! host-local wake leader; every bridge still observes lifecycle events.
 //! A per-TUI loopback proxy observes that connection's authoritative
@@ -57,7 +58,8 @@ use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use hyphae::Gettable;
 use marshal_entities::{
-    GetAllMessageReads, GetAllMessages, GetAllSessions, Message, MessageRead, Session, SessionId,
+    GetAllMessageReads, GetAllMessages, GetAllRoomMembers, GetAllSessions, Message, MessageRead,
+    ROOM_MAIL_WINDOW_MS, RoomMember, Session, SessionId,
 };
 use myko::client::MykoClient;
 use serde::{Deserialize, Serialize};
@@ -1279,6 +1281,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     let sessions = client.watch_query::<GetAllSessions>(GetAllSessions {});
     let messages = client.watch_query::<GetAllMessages>(GetAllMessages {});
     let reads = client.watch_query::<GetAllMessageReads>(GetAllMessageReads {});
+    let members = client.watch_query::<GetAllRoomMembers>(GetAllRoomMembers {});
     crate::tls_link::connect(&client, args.daemon.clone());
 
     log::info!(
@@ -1379,11 +1382,14 @@ pub async fn run(args: &[String]) -> Result<()> {
         let session_snapshot = sessions.get();
         let message_snapshot = messages.get();
         let read_snapshot = reads.get();
+        let member_snapshot = members.get();
         let candidates = unread_local_codex_sessions(
             &session_snapshot,
             &message_snapshot,
             &read_snapshot,
+            &member_snapshot,
             &local_host,
+            chrono::Utc::now().timestamp_millis(),
         );
         retain_active_cooldowns(&mut cooldowns, now);
 
@@ -2476,15 +2482,19 @@ fn strip_marshal_thread_name_prefix<'a>(name: &'a str, nickname: &str) -> &'a st
     base
 }
 
-/// Direct, unread, hook-owned sessions on this host. Hook-owned Codex sessions
-/// have no WS `client_id`; Claude shims do. The app-server itself is the final
+/// Hook-owned sessions on this host with unread mail: direct, or since MAR-108
+/// a room broadcast of the last [`ROOM_MAIL_WINDOW_MS`] to a room they had
+/// joined by then, not their own, and not to `everyone`, which stays ambient. The same mail the daemon's hooks show them.
+/// Hook-owned Codex sessions have no WS `client_id`; Claude shims do. The app-server itself is the final
 /// authority: a plain Codex thread is not present there and the wake request
 /// simply fails while its durable inbox remains untouched.
 fn unread_local_codex_sessions(
     sessions: &[Arc<Session>],
     messages: &[Arc<Message>],
     reads: &[Arc<MessageRead>],
+    members: &[Arc<RoomMember>],
     local_host: &str,
+    now_ms: i64,
 ) -> HashSet<SessionId> {
     let local_hook_sessions: HashSet<SessionId> = sessions
         .iter()
@@ -2502,15 +2512,32 @@ fn unread_local_codex_sessions(
         .map(|read| (read.message_id.0.as_ref(), read.session_id.0.as_ref()))
         .collect();
 
-    messages
-        .iter()
-        .filter_map(|message| {
-            let recipient = message.to_session_id.as_ref()?;
-            (local_hook_sessions.contains(recipient)
-                && !read_pairs.contains(&(message.id.0.as_ref(), recipient.0.as_ref())))
-            .then(|| recipient.clone())
-        })
-        .collect()
+    let unread = |message: &Message, recipient: &SessionId| {
+        local_hook_sessions.contains(recipient)
+            && !read_pairs.contains(&(message.id.0.as_ref(), recipient.0.as_ref()))
+    };
+    let mut wake = HashSet::new();
+    for message in messages {
+        if let Some(recipient) = message.to_session_id.as_ref() {
+            if unread(message, recipient) {
+                wake.insert(recipient.clone());
+            }
+        } else if let Some(room) = message.to_room_id.as_ref()
+            && marshal_entities::room_wakes(room)
+            && message.sent_at >= now_ms - ROOM_MAIL_WINDOW_MS
+        {
+            for member in members.iter().filter(|m| {
+                &m.room_id == room
+                    && m.joined_at <= message.sent_at
+                    && m.session_id != message.from_session_id
+            }) {
+                if unread(message, &member.session_id) {
+                    wake.insert(member.session_id.clone());
+                }
+            }
+        }
+    }
+    wake
 }
 
 async fn start_thread(app_server: &AppServerEndpoint, session_id: &SessionId) -> Result<String> {
@@ -3302,10 +3329,88 @@ mod tests {
             message("m-remote", Some("remote-codex")),
             message("m-room", None),
         ];
+        // m-room goes to no room at all, so with no members it wakes no one.
 
         assert_eq!(
-            unread_local_codex_sessions(&sessions, &messages, &[], "host-a"),
+            unread_local_codex_sessions(&sessions, &messages, &[], &[], "host-a", 10),
             HashSet::from([SessionId(Arc::from("local-codex"))])
+        );
+    }
+
+    fn room_message(id: &str, room: &str, from: &str, sent_at: i64) -> Arc<Message> {
+        let mut m = (*message(id, None)).clone();
+        m.from_session_id = SessionId(Arc::from(from));
+        m.to_room_id = Some(marshal_entities::RoomId(Arc::from(room)));
+        m.sent_at = sent_at;
+        Arc::new(m)
+    }
+
+    fn member(session: &str, joined_at: i64) -> Arc<RoomMember> {
+        Arc::new(RoomMember {
+            id: marshal_entities::RoomMemberId(Arc::from(format!("project:x::{session}"))),
+            room_id: marshal_entities::RoomId(Arc::from("project:x")),
+            session_id: SessionId(Arc::from(session)),
+            joined_at,
+        })
+    }
+
+    #[test]
+    fn a_recent_broadcast_wakes_local_members_but_not_its_sender_nor_everyone() {
+        let now = 10 * ROOM_MAIL_WINDOW_MS;
+        let sessions = vec![
+            session("member", "host-a", true),
+            session("late-joiner", "host-a", true),
+            session("sender", "host-a", true),
+            session("outsider", "host-a", true),
+        ];
+        let members = vec![
+            member("member", 0),
+            member("late-joiner", now),
+            member("sender", 0),
+        ];
+        let messages = vec![room_message("m-room", "project:x", "sender", now - 1_000)];
+        assert_eq!(
+            unread_local_codex_sessions(&sessions, &messages, &[], &members, "host-a", now),
+            HashSet::from([SessionId(Arc::from("member"))])
+        );
+
+        let reads = vec![Arc::new(MessageRead {
+            id: MessageReadId(Arc::from("m-room::member")),
+            message_id: MessageId(Arc::from("m-room")),
+            session_id: SessionId(Arc::from("member")),
+            read_at: now,
+        })];
+        assert!(
+            unread_local_codex_sessions(&sessions, &messages, &reads, &members, "host-a", now)
+                .is_empty()
+        );
+
+        // `everyone` stays ambient, whoever is in it.
+        let everyone_members: Vec<_> = ["member", "sender"]
+            .iter()
+            .map(|id| {
+                Arc::new(RoomMember {
+                    id: marshal_entities::RoomMemberId(Arc::from(format!("everyone::{id}"))),
+                    room_id: marshal_entities::RoomId(Arc::from("everyone")),
+                    session_id: SessionId(Arc::from(*id)),
+                    joined_at: 0,
+                })
+            })
+            .collect();
+        let ambient = vec![room_message("m-all", "everyone", "sender", now - 1_000)];
+        assert!(
+            unread_local_codex_sessions(&sessions, &ambient, &[], &everyone_members, "host-a", now)
+                .is_empty()
+        );
+
+        let stale = vec![room_message(
+            "m-old",
+            "project:x",
+            "sender",
+            now - ROOM_MAIL_WINDOW_MS - 1,
+        )];
+        assert!(
+            unread_local_codex_sessions(&sessions, &stale, &[], &members, "host-a", now).is_empty()
         );
     }
 
@@ -3320,7 +3425,9 @@ mod tests {
             read_at: 3,
         })];
 
-        assert!(unread_local_codex_sessions(&sessions, &messages, &reads, "host-a").is_empty());
+        assert!(
+            unread_local_codex_sessions(&sessions, &messages, &reads, &[], "host-a", 10).is_empty()
+        );
     }
 
     #[test]
