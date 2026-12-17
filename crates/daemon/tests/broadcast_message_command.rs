@@ -326,10 +326,22 @@ fn a_room_whose_other_members_have_all_left_has_no_one_to_broadcast_to() {
 
 // ── MAR-108: a broadcast wakes and reaches members like a DM ──────────────
 
+/// `sender` and `peer` in `project:x`, a room whose broadcasts wake.
+fn project_room_with_two(ctx: &MykoServerContext) {
+    room_with_two(ctx);
+    set_room(ctx, "project:x");
+    set_member(ctx, "project:x", "sender");
+    set_member(ctx, "project:x", "peer");
+}
+
 fn broadcast(ctx: &MykoServerContext, body: &str) -> marshal_entities::MessageId {
+    broadcast_to(ctx, "project:x", body)
+}
+
+fn broadcast_to(ctx: &MykoServerContext, room: &str, body: &str) -> marshal_entities::MessageId {
     BroadcastMessage {
         response_required: false,
-        to_room_id: RoomId(Arc::from("everyone")),
+        to_room_id: RoomId(Arc::from(room)),
         body: body.into(),
         as_session: None,
     }
@@ -351,21 +363,21 @@ fn wait_poll(ctx: &MykoServerContext, sid: &str) -> Option<String> {
 #[test]
 fn a_broadcast_wakes_a_parked_member_once_and_names_its_room() {
     let ctx = setup();
-    room_with_two(&ctx);
+    project_room_with_two(&ctx);
     assert_eq!(wait_poll(&ctx, "peer"), None, "nothing to wake on yet");
 
     let id = broadcast(&ctx, "deploy starting");
     let woke = wait_poll(&ctx, "peer").expect("the broadcast wakes the member");
     assert!(woke.contains("deploy starting"), "{woke}");
     assert!(woke.contains(id.0.as_ref()), "{woke}");
-    assert!(woke.contains(" to room everyone "), "{woke}");
+    assert!(woke.contains(" to room project:x "), "{woke}");
     assert_eq!(wait_poll(&ctx, "peer"), None, "acked, so it wakes once");
 }
 
 #[test]
 fn the_sender_is_not_woken_by_its_own_broadcast() {
     let ctx = setup();
-    room_with_two(&ctx);
+    project_room_with_two(&ctx);
     broadcast(&ctx, "deploy starting");
     assert_eq!(wait_poll(&ctx, "sender"), None);
 }
@@ -373,7 +385,7 @@ fn the_sender_is_not_woken_by_its_own_broadcast() {
 #[test]
 fn a_mentioned_member_gets_the_ping_and_not_the_broadcast_too() {
     let ctx = setup();
-    room_with_two(&ctx);
+    project_room_with_two(&ctx);
     // No client, so the ping isn't pushed live and waits in the inbox.
     set_session(&ctx, &session("peer", None));
     let nick = marshal_entities::nickname("peer");
@@ -390,14 +402,14 @@ fn a_mentioned_member_gets_the_ping_and_not_the_broadcast_too() {
 #[test]
 fn a_stale_broadcast_does_not_wake_anyone() {
     let ctx = setup();
-    room_with_two(&ctx);
+    project_room_with_two(&ctx);
     let old = chrono::Utc::now().timestamp_millis() - daemon::hooks::ROOM_MAIL_WINDOW_MS - 1_000;
     let m = Message {
         response_required: false,
         id: marshal_entities::MessageId(Arc::from(Uuid::now_v7().to_string())),
         from_session_id: SessionId(Arc::from("sender")),
         to_session_id: None,
-        to_room_id: Some(RoomId(Arc::from("everyone"))),
+        to_room_id: Some(RoomId(Arc::from("project:x"))),
         to_operator: None,
         body: "an hour ago".into(),
         sent_at: old,
@@ -408,4 +420,12 @@ fn a_stale_broadcast_does_not_wake_anyone() {
     ctx.apply_event_batch(vec![event])
         .expect("apply Message SET");
     assert_eq!(wait_poll(&ctx, "peer"), None);
+}
+
+#[test]
+fn a_broadcast_to_everyone_stays_ambient() {
+    let ctx = setup();
+    project_room_with_two(&ctx);
+    broadcast_to(&ctx, "everyone", "for the record");
+    assert_eq!(wait_poll(&ctx, "peer"), None, "everyone doesn't wake");
 }

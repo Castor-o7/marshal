@@ -187,13 +187,14 @@ impl CommandHandler for BroadcastMessage {
                 continue;
             };
 
-            // No live push. Since MAR-108 a broadcast reaches each member through
+            // No live push. Since MAR-108 a broadcast to an op:, project: or
+            // ad-hoc room reaches each member through
             // the same pull as a direct message: the daemon's hooks show it at the
             // member's next hook and a parked member's wait wakes on it (Codex's
             // bridge too), labelled with its room and only within
-            // `ROOM_MAIL_WINDOW_MS`. Upstream #47 had made broadcasts ambient
-            // because pushing them hijacked whole workspaces; the window, the
-            // room label and the inbox's budget are what limit that now.
+            // `ROOM_MAIL_WINDOW_MS`. `everyone` stays ambient (`room_wakes`):
+            // upstream #47 made broadcasts ambient because pushing them hijacked
+            // whole workspaces, and every session is in `everyone`.
             // `delivered` means "on the roster, and will get it at its next hook".
             let _ = client_id;
             delivered.push(DeliveredRecipient {

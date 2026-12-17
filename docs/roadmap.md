@@ -299,12 +299,15 @@ launcher.
   shim, for the watchman to take to Josh. Design only: no code.
 - [ ] **MAR-108: Supporting: A broadcast wakes a parked session, as a DM does.** Rally 0xF triage 6,
   part 1. A broadcast was ambient: it never woke anyone or showed at a hook, so a session parked
-  waiting missed it until someone read the room. Done when: a room broadcast of the last hour
-  (`ROOM_MAIL_WINDOW_MS`) wakes an idle member and shows at a busy one's next hook, once, through the
+  waiting missed it until someone read the room. Done when: a broadcast of the last hour
+  (`ROOM_MAIL_WINDOW_MS`) to an `op:`, `project:` or ad-hoc room wakes an idle member and shows at a busy one's next hook, once, through the
   daemon's hooks and the Codex bridge alike; the line names the room; the sender's own broadcast
   doesn't wake it; a member the broadcast `@mention`s gets the ping and not the room copy as well;
-  older broadcasts don't flood in after the upgrade; and conformance scenario 7 is
-  `broadcast-wakes`, passing for Claude and Codex.
+  older broadcasts don't flood in after the upgrade; one to `everyone` stays ambient (the watchman's
+  call: Josh runs sessions outside the rally on the same daemon, and waking them all is upstream
+  #47's hijack); and conformance scenario 7 is `broadcast-wakes`, passing for Claude and Codex.
+  Part 2, its own story: a per-rally room (e.g. `rally:0xF`) the rally's teams join at open, for the
+  watchman to broadcast to.
 - Watch item (2026-12-17): `marshal-launch-ssh::ssh_adapter
   an_unreachable_target_starts_nothing_and_says_so` failed once in a local full nextest run (on
   MAR-107's branch, which doesn't touch the crate) and passed 3 of 3 alone, and in the next full run.

@@ -901,7 +901,8 @@ fn handle_offers(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome {
 pub use marshal_entities::ROOM_MAIL_WINDOW_MS;
 
 /// `direct` (the unread direct mail) with `sid`'s unread room broadcasts of the
-/// last [`ROOM_MAIL_WINDOW_MS`] added (MAR-108), newest first, at most 20. A
+/// last [`ROOM_MAIL_WINDOW_MS`] added (MAR-108), newest first, at most 20,
+/// except `everyone`'s, which stay ambient ([`marshal_entities::room_wakes`]). A
 /// broadcast `sid` sent itself is addressed to its own room too, and nobody
 /// reads it, so it's acked here, silently, and never shown.
 fn with_room_mail(
@@ -926,7 +927,11 @@ fn with_room_mail(
     let (own, others): (Vec<MessageView>, Vec<MessageView>) = rooms
         .messages
         .into_iter()
-        .filter(|m| m.to_room_id.is_some())
+        .filter(|m| {
+            m.to_room_id
+                .as_ref()
+                .is_some_and(marshal_entities::room_wakes)
+        })
         .partition(|m| &m.from_session_id == sid);
     if !own.is_empty() {
         let acked = (AckMessages {
