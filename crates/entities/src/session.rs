@@ -384,6 +384,16 @@ pub struct Session {
 /// register to send from a terminal (MAR-78 names its mail by this).
 pub const TERMINAL_KIND: &str = "terminal";
 
+/// `Session::kind` of the short-lived session Rally registers to send its digest from
+/// (`rally-digest@<host>`, RAL-199): like [`TERMINAL_KIND`], a sender, not an agent.
+pub const SERVICE_KIND: &str = "service";
+
+/// Whether a session is a short-lived sender ([`TERMINAL_KIND`], [`SERVICE_KIND`]) rather than an
+/// agent. Such a session joins `everyone` only, never its `op:` or `project:` room (MAR-101).
+pub fn is_transient_sender(session: &Session) -> bool {
+    matches!(session.kind.as_deref(), Some(TERMINAL_KIND | SERVICE_KIND))
+}
+
 pub fn resolve_caller(
     ctx: &CommandContext,
     sessions: &[Arc<Session>],
