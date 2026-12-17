@@ -44,6 +44,89 @@ use myko::{core::item::Eventable, server::MykoServerContext, utils::downcast_ite
 /// it going stale).
 pub const STALE_AFTER: Duration = Duration::from_secs(60);
 
+/// The grace for a WS-shim session from another machine (MAR-109): one whose
+/// attested `host.name` isn't this daemon's own. A laptop that sleeps drops its
+/// socket and comes back minutes later; at 60 s it was reaped and re-registered
+/// again and again. Measured on a1 (11-17 to 11-25, 168 reaps followed by a
+/// return): the median gap from reap to return was 505 s and 96% came back
+/// within this, so a sleeping Mac keeps its row. The cost: a remote session
+/// that really died stays on the roster, stale, up to this long, and its unread
+/// mail is kept until then. A local session still goes at [`STALE_AFTER`]: its
+/// agent's process ends with it, so a longer wait only hides a crash.
+/// `MARSHAL_REMOTE_GRACE_SECS` overrides it.
+pub const REMOTE_STALE_AFTER: Duration = Duration::from_secs(20 * 60);
+
+/// The environment variable that overrides [`REMOTE_STALE_AFTER`], in seconds.
+pub const REMOTE_GRACE_ENV: &str = "MARSHAL_REMOTE_GRACE_SECS";
+
+/// How long a WS-shim session without a live client is kept, by where it runs
+/// (MAR-109).
+#[derive(Clone, Debug)]
+pub struct Grace {
+    /// This daemon's host name, as the sessions on it declare theirs.
+    pub local_host: String,
+    /// The grace for a session from any other host.
+    pub remote: Duration,
+}
+
+impl Grace {
+    /// This machine's host name, and the remote grace from
+    /// [`REMOTE_GRACE_ENV`] or [`REMOTE_STALE_AFTER`]. A value that isn't a
+    /// whole number of seconds, or is under [`STALE_AFTER`], is ignored with a
+    /// warning, since a remote grace shorter than the local one would only
+    /// reap remote sessions faster.
+    pub fn from_env() -> Self {
+        let local_host = gethostname::gethostname().into_string().unwrap_or_default();
+        let remote = remote_grace(std::env::var(REMOTE_GRACE_ENV).ok().as_deref());
+        Self { local_host, remote }
+    }
+
+    /// The grace for `session`. It's keyed on the session's host name, which
+    /// a paired machine's pairing attests (`attested_host`), never on the
+    /// connection's peer address: through an SSH tunnel every remote client
+    /// connects from 127.0.0.1. A session with no host, or one named as this
+    /// machine (without case, and without a trailing `.local`), is local; so
+    /// is the shim's `unknown`, since nothing says it's elsewhere.
+    pub fn for_session(&self, session: &Session) -> Duration {
+        let Some(host) = session.host.as_ref() else {
+            return STALE_AFTER;
+        };
+        let name = bare_host(&host.name);
+        if name.is_empty() || name == "unknown" || name == bare_host(&self.local_host) {
+            STALE_AFTER
+        } else {
+            self.remote
+        }
+    }
+}
+
+/// The remote grace [`REMOTE_GRACE_ENV`]'s value gives (MAR-109): whole
+/// seconds of at least [`STALE_AFTER`], or [`REMOTE_STALE_AFTER`] when it's
+/// unset or isn't that, with a warning.
+fn remote_grace(value: Option<&str>) -> Duration {
+    let Some(text) = value else {
+        return REMOTE_STALE_AFTER;
+    };
+    match text.trim().parse::<u64>() {
+        Ok(secs) if Duration::from_secs(secs) >= STALE_AFTER => Duration::from_secs(secs),
+        _ => {
+            log::warn!(
+                "[cleanup] {REMOTE_GRACE_ENV}={text:?} isn't a number of seconds of at least {}; \
+                 using {} s",
+                STALE_AFTER.as_secs(),
+                REMOTE_STALE_AFTER.as_secs()
+            );
+            REMOTE_STALE_AFTER
+        }
+    }
+}
+
+/// A host name to compare: lower case, without a trailing dot or `.local`.
+fn bare_host(name: &str) -> String {
+    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    name.strip_suffix(".local").unwrap_or(&name).to_owned()
+}
+
 /// The furthest ahead a `WakeWatcher`'s `until` may lie and still keep a
 /// disconnected session (MAR-6). The hook listener writes `until` at most
 /// `hooks::WAKE_WATCHER_TTL_MS` ahead. Any connected client can write a
@@ -103,6 +186,13 @@ pub async fn run_sweeper_when_ready(ctx: MykoServerContext, ready: impl Fn() -> 
 
 /// Run the sweeper forever. Started only by [`run_sweeper_when_ready`].
 async fn run_sweeper(ctx: MykoServerContext) {
+    let grace = Grace::from_env();
+    log::info!(
+        "marshal-daemon: a session's reconnect grace is {} s here ({}), {} s from another host",
+        STALE_AFTER.as_secs(),
+        grace.local_host,
+        grace.remote.as_secs()
+    );
     let mut disconnected_since: HashMap<Arc<str>, Instant> = HashMap::new();
     let mut interval = tokio::time::interval(TICK_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -110,7 +200,7 @@ async fn run_sweeper(ctx: MykoServerContext) {
 
     loop {
         interval.tick().await;
-        sweep_once(&ctx, &mut disconnected_since);
+        sweep_once(&ctx, &mut disconnected_since, &grace);
         crate::succession::recheck_pending(
             &crate::succession::internal_ctx(&ctx),
             Utc::now().timestamp_millis(),
@@ -415,7 +505,11 @@ fn sweep_rooms(ctx: &MykoServerContext) {
     }
 }
 
-fn sweep_once(ctx: &MykoServerContext, disconnected_since: &mut HashMap<Arc<str>, Instant>) {
+fn sweep_once(
+    ctx: &MykoServerContext,
+    disconnected_since: &mut HashMap<Arc<str>, Instant>,
+    grace: &Grace,
+) {
     let Some(session_store) = ctx.registry.get(Session::ENTITY_NAME_STATIC) else {
         return;
     };
@@ -491,11 +585,12 @@ fn sweep_once(ctx: &MykoServerContext, disconnected_since: &mut HashMap<Arc<str>
             Some(_) if held.contains(&id) => {
                 disconnected_since.remove(&id);
             }
-            // WS shim session whose client has gone: reconnect grace.
+            // WS shim session whose client has gone: reconnect grace, longer
+            // for a session from another host (MAR-109).
             Some(_) => {
                 still_disconnected.insert(id.clone());
                 let first_seen = *disconnected_since.entry(id.clone()).or_insert(now);
-                if now.duration_since(first_seen) >= STALE_AFTER {
+                if now.duration_since(first_seen) >= grace.for_session(&session) {
                     to_delete.push(id);
                 }
             }
@@ -667,7 +762,7 @@ mod tests {
         let ctx = setup();
         set_hook_session(&ctx, "idle-codex", Utc::now().timestamp_millis());
 
-        sweep_once(&ctx, &mut HashMap::new());
+        sweep_once(&ctx, &mut HashMap::new(), &grace());
 
         assert!(
             session_ids(&ctx).contains("idle-codex"),
@@ -689,6 +784,33 @@ mod tests {
     }
 
     fn set_ws_session(ctx: &MykoServerContext, id: &str, client: &str) {
+        set_ws_session_on(ctx, id, client, None);
+    }
+
+    /// The grace the tests run with: this daemon is `Murph`, and the remote
+    /// grace is the default.
+    fn grace() -> Grace {
+        Grace {
+            local_host: "Murph".into(),
+            remote: REMOTE_STALE_AFTER,
+        }
+    }
+
+    fn host(name: &str) -> Option<marshal_entities::HostInfo> {
+        Some(marshal_entities::HostInfo {
+            name: name.into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+        })
+    }
+
+    /// A WS session on `host`.
+    fn set_ws_session_on(
+        ctx: &MykoServerContext,
+        id: &str,
+        client: &str,
+        host: Option<marshal_entities::HostInfo>,
+    ) {
         let session = Session {
             id: SessionId(Arc::from(id)),
             client_id: Some(myko::entities::client::ClientId(Arc::from(client))),
@@ -706,7 +828,7 @@ mod tests {
             last_tool: None,
             last_tool_at: None,
             operator: None,
-            host: None,
+            host,
             project: None,
             channels_enabled: None,
             acks_pushes: None,
@@ -738,7 +860,7 @@ mod tests {
             .checked_sub(STALE_AFTER + Duration::from_secs(1))
             .expect("monotonic clock is past the grace");
         let mut disconnected_since = HashMap::from([(Arc::<str>::from(id), dropped)]);
-        sweep_once(ctx, &mut disconnected_since);
+        sweep_once(ctx, &mut disconnected_since, &grace());
         session_ids(ctx).contains(id)
     }
 
@@ -753,7 +875,7 @@ mod tests {
             .checked_sub(STALE_AFTER + Duration::from_secs(1))
             .unwrap();
         let mut disconnected_since = HashMap::from([(Arc::<str>::from("waiting"), dropped)]);
-        sweep_once(&ctx, &mut disconnected_since);
+        sweep_once(&ctx, &mut disconnected_since, &grace());
 
         assert!(
             session_ids(&ctx).contains("waiting"),
@@ -778,6 +900,100 @@ mod tests {
             !survives_a_drop_past_the_grace(&ctx, "lapsed"),
             "a wait that has stopped counting keeps nothing"
         );
+    }
+
+    /// Sweep `id` as a WS session whose client dropped `ago`, and say whether
+    /// it survived.
+    fn survives_a_drop(ctx: &MykoServerContext, id: &str, ago: Duration) -> bool {
+        let dropped = Instant::now()
+            .checked_sub(ago)
+            .expect("monotonic clock is past it");
+        let mut disconnected_since = HashMap::from([(Arc::<str>::from(id), dropped)]);
+        sweep_once(ctx, &mut disconnected_since, &grace());
+        session_ids(ctx).contains(id)
+    }
+
+    const PAST_LOCAL: Duration = Duration::from_secs(61);
+    const PAST_REMOTE: Duration = Duration::from_secs(20 * 60 + 1);
+
+    /// MAR-109: a session from another host outlasts the local grace, as a
+    /// sleeping laptop needs, and goes once the remote grace has passed.
+    #[test]
+    fn a_remote_session_gets_the_longer_grace() {
+        let ctx = setup();
+        set_client(&ctx, "other-client");
+        set_ws_session_on(&ctx, "mac", "gone-client", host("a1"));
+        assert!(survives_a_drop(&ctx, "mac", PAST_LOCAL), "kept past 60 s");
+        assert!(
+            survives_a_drop(&ctx, "mac", Duration::from_secs(19 * 60)),
+            "kept at 19 min"
+        );
+        assert!(
+            !survives_a_drop(&ctx, "mac", PAST_REMOTE),
+            "gone past 20 min"
+        );
+    }
+
+    /// MAR-109: a session on this host, however it spells the name, or with no
+    /// host or the shim's `unknown`, still goes at 60 s.
+    #[test]
+    fn a_local_session_keeps_the_60_second_grace() {
+        let ctx = setup();
+        set_client(&ctx, "other-client");
+        for (id, on) in [
+            ("same", host("Murph")),
+            ("lower", host("murph")),
+            ("dot-local", host("MURPH.local")),
+            ("no-host", None),
+            ("unknown", host("unknown")),
+        ] {
+            set_ws_session_on(&ctx, id, "gone-client", on);
+            assert!(!survives_a_drop(&ctx, id, PAST_LOCAL), "{id} is local");
+        }
+        // `a1.local` is a1, which isn't this host.
+        set_ws_session_on(&ctx, "mac-local", "gone-client", host("a1.local"));
+        assert!(survives_a_drop(&ctx, "mac-local", PAST_LOCAL));
+    }
+
+    /// MAR-109, after A1: the Mac comes in through an SSH tunnel, so its
+    /// client's peer address is 127.0.0.1, as a local one's is. The grace
+    /// follows the session's host, not the peer, so it's still remote.
+    #[test]
+    fn a_remote_host_through_a_loopback_tunnel_is_still_remote() {
+        let ctx = setup();
+        let tunnelled = myko::entities::client::Client {
+            id: myko::entities::client::ClientId(Arc::from("via-tunnel")),
+            server_id: myko::entities::server::ServerId(Arc::from("srv")),
+            address: Some(Arc::from("127.0.0.1:52344")),
+            windback: None,
+        };
+        let ev = MEvent::from_item(&tunnelled, MEventType::SET, &Uuid::new_v4().to_string());
+        ctx.apply_event_batch(vec![ev]).expect("apply Client SET");
+        set_ws_session_on(&ctx, "mac", "via-tunnel", host("a1"));
+        set_ws_session_on(&ctx, "local", "via-tunnel", host("Murph"));
+        // Connected: both healthy, whatever the grace.
+        let mut since = HashMap::new();
+        sweep_once(&ctx, &mut since, &grace());
+        assert!(session_ids(&ctx).contains("mac") && since.is_empty());
+
+        // The tunnel drops: the Mac's session gets the remote grace, the local
+        // one on the same loopback peer the local grace.
+        ctx.del_by_id("Client", "via-tunnel")
+            .expect("DEL the client");
+        assert!(survives_a_drop(&ctx, "mac", PAST_LOCAL));
+        assert!(!survives_a_drop(&ctx, "local", PAST_LOCAL));
+        assert!(!survives_a_drop(&ctx, "mac", PAST_REMOTE));
+    }
+
+    #[test]
+    fn the_remote_grace_can_be_set_but_not_below_the_local_one() {
+        assert_eq!(remote_grace(None), REMOTE_STALE_AFTER);
+        assert_eq!(remote_grace(Some("1800")), Duration::from_secs(1800));
+        assert_eq!(remote_grace(Some(" 600 ")), Duration::from_secs(600));
+        assert_eq!(remote_grace(Some("60")), STALE_AFTER);
+        for bad in ["30", "ten", "", "-5", "1.5"] {
+            assert_eq!(remote_grace(Some(bad)), REMOTE_STALE_AFTER, "{bad:?}");
+        }
     }
 
     /// MAR-82: a reaped session's offers are dropped with it, as at
@@ -822,7 +1038,7 @@ mod tests {
         set_hook_session(&ctx, "dead-codex", stale);
         set_hook_session(&ctx, "live-codex", Utc::now().timestamp_millis());
 
-        sweep_once(&ctx, &mut HashMap::new());
+        sweep_once(&ctx, &mut HashMap::new(), &grace());
 
         let ids = session_ids(&ctx);
         assert!(

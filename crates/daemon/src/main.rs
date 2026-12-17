@@ -780,6 +780,7 @@ fn marshal_server_info() -> ServerInfo {
              - BroadcastMessage {{ toRoomId, body, asSession }}\n\
              - JoinRoom         {{ name, description?, asSession }}\n\
              - LeaveRoom        {{ room, asSession }}   (room = id or name)\n\
+             - SetRoomMembers / CloseRoom: Rally's alone, for its `rally:` rooms\n\
              - AckMessages      {{ messageIds, asSession }}   (rarely needed: inbound \
              messages are auto-acked when surfaced to you at turn start)\n\
              e.g. execute `await myko.command('SendMessage', {{toSessionId, body, asSession}})`.\n\

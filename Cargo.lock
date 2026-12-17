@@ -2981,6 +2981,7 @@ dependencies = [
  "chrono",
  "env_logger",
  "futures-util",
+ "gethostname",
  "getrandom 0.3.4",
  "hyphae",
  "libc",

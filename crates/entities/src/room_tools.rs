@@ -230,14 +230,18 @@ fn resolve_caller_session(
 }
 
 /// Reserved room names + prefixes that can't be created via JoinRoom.
-/// Owned by the AutoRoomSaga.
+/// Owned by the AutoRoomSaga, and `rally:` by Rally (MAR-110).
 pub fn is_reserved_room_name(name: &str) -> bool {
     let n = name.trim();
     if n.eq_ignore_ascii_case("everyone") {
         return true;
     }
     let lower = n.to_ascii_lowercase();
-    lower.starts_with("host:") || lower.starts_with("op:") || lower.starts_with("project:")
+    lower.starts_with("host:")
+        || lower.starts_with("op:")
+        || lower.starts_with("project:")
+        // Rally's rooms (MAR-110): only Rally's `SetRoomMembers` makes them.
+        || lower.starts_with(crate::RALLY_ROOM_PREFIX)
 }
 
 /// Slugify a user-supplied name into a room id: lowercase, ASCII
@@ -280,6 +284,8 @@ mod tests {
         assert!(is_reserved_room_name("everyone"));
         assert!(is_reserved_room_name("EVERYONE"));
         assert!(is_reserved_room_name("host:laptop"));
+        assert!(is_reserved_room_name("rally:R-12"));
+        assert!(is_reserved_room_name("Rally:0xF"));
         assert!(is_reserved_room_name("Op:trevor"));
         assert!(is_reserved_room_name("project:marshal"));
         assert!(!is_reserved_room_name("frontend"));

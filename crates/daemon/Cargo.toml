@@ -54,6 +54,8 @@ sha2 = "0.10"
 getrandom = "0.3"
 base64 = "0.22"
 futures-util = { workspace = true }
+# A session from another host gets a longer reconnect grace (MAR-109).
+gethostname = "1"
 
 [target.'cfg(unix)'.dependencies]
 # controls.rs checks a control file is owned by the daemon's own user.
