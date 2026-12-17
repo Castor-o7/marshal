@@ -1078,7 +1078,10 @@ mod tests {
                 agent_id: None,
                 session_name: None,
                 activity: None,
+                activity_at: None,
                 kind: None,
+                harness: None,
+                identity: None,
             }));
             for room in ["everyone".to_string(), format!("room{i}")] {
                 snap.members.push(Arc::new(RoomMember {
@@ -1313,6 +1316,8 @@ mod tests {
                 response_required: false,
                 body: format!("message-body-{i}"),
                 sent_at: 0,
+                from_kind: None,
+                from_machine: None,
             }));
         }
         for (pane, first_label, last_label) in [
