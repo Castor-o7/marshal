@@ -262,6 +262,26 @@ impl CommandHandler for ReadMessages {
     }
 }
 
+/// How far back an unread room broadcast still wakes a member or shows at its
+/// hooks (MAR-108). A broadcast is about now: one an hour old is stale, and
+/// every session holds a backlog of broadcasts from before broadcasts woke
+/// anyone, which the first hook after the upgrade would otherwise dump in.
+/// Older ones stay readable with an explicit `marshal://messages` read. Direct
+/// mail has no window. The daemon's hooks and the Codex bridge both use it.
+pub const ROOM_MAIL_WINDOW_MS: i64 = 60 * 60 * 1000;
+
+/// The room every session is in. A broadcast there stays ambient: it neither
+/// wakes a member nor shows at its hooks (MAR-108, decided by the watchman).
+/// Josh runs sessions outside any rally on the same daemon, and waking all of
+/// them on every broadcast is the hijack upstream #47 fixed.
+pub const AMBIENT_ROOM: &str = "everyone";
+
+/// Whether a broadcast to `room` reaches its members like a direct message:
+/// every room but [`AMBIENT_ROOM`] (`op:`, `project:` and ad-hoc rooms).
+pub fn room_wakes(room: &RoomId) -> bool {
+    room.0.as_ref() != AMBIENT_ROOM
+}
+
 fn joined_before(joined_at: Option<&i64>, sent_at: i64) -> bool {
     joined_at.map(|j| *j <= sent_at).unwrap_or(false)
 }
