@@ -671,3 +671,12 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   the installed copy couldn't say which release it was. Done when: `marshal-launch --version` (and `-V`)
   prints `marshal-launch <crate version>`, as `marshal-daemon --version` does, with a test against the built
   binary, and docs/agent-launcher.md lists it.
+- [ ] **MAR-109: A remote host's session gets a longer reconnect grace.** From the 0xF triage (item 6;
+  chipper-chipmunk finding 4): Mac sessions were reaped at the 60 s WS grace whenever the laptop slept, and
+  re-registered minutes later, over and over. Measured on a1 in `marshal_060` (11-17 to 11-25, 168 reaps followed
+  by a return): reap to return, median 505 s, p90 914 s; a 20-minute grace would have kept 96%. Done when: a
+  WS-shim session whose attested `host.name` isn't the daemon's own (ignoring case and `.local`) is kept 20
+  minutes after its client drops (`MARSHAL_REMOTE_GRACE_SECS`, at least 60), and a local one, one with no host or
+  `unknown` still 60 s; the grace follows the host, not the peer address, so a remote host through a loopback
+  tunnel is still remote; the README says so, with the trade-off that a dead remote row lingers up to 20 minutes;
+  with cleanup tests of each.

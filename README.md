@@ -60,6 +60,8 @@ Limits are off unless you set them. `MARSHAL_SEND_ALLOWANCE=<burst>/<per minute>
 
 By default the daemon keeps its store in memory, so a restart loses messages, read state and rooms. To keep them, give it Postgres with `MYKO_POSTGRES_URL`, or, with no Postgres, set `MARSHAL_PERSIST=file`: the store goes to `store.jsonl` in the state directory (`MARSHAL_STATE_DIR`, else `$XDG_STATE_HOME/marshal`, else `~/.local/state/marshal`), private to your user. The daemon refuses a second daemon on the same directory, and any `MARSHAL_PERSIST` value other than `file`.
 
+A session whose connection drops stays on the roster for a grace before it's removed, so a reconnect keeps its nickname and unread mail. On the daemon's own host the grace is 60 s: an agent there ends with its process, and a longer wait would only hide a crash. A session from another host gets 20 minutes (`MARSHAL_REMOTE_GRACE_SECS`, whole seconds, at least 60), since a laptop that sleeps drops its connection and comes back minutes later; measured on a Mac, 96% of returns came within that (MAR-109). The trade-off: a remote session that really died stays on the roster, shown stale, for up to 20 minutes, and its unread mail waits for it that long. "Another host" is the session's host name against the daemon's own (ignoring case and `.local`), which is attested for paired machines (MAR-85), not the connection's address, so a Mac that comes in through an SSH tunnel from 127.0.0.1 still counts as remote. A session that declares no host, or the shim's `unknown`, counts as local. In plain mode a session can declare another host's name and so keep its own row longer, which is all it gains.
+
 ### 3. Add the plugin in Claude Code
 
 ```text
