@@ -220,4 +220,18 @@ fn myko_s_own_port_serves_nothing_at_the_known_paths() {
     assert!(!reply.contains("EXECUTED"), "{reply}");
     // Through the front, the WebSocket still works.
     assert_eq!(request(d.public, &ws_upgrade(None), "").0, 101);
+
+    // MAR-107: myko's startup line names both paths; the log never holds them.
+    let log = std::fs::read_to_string(d.state.path().join("daemon.log")).unwrap();
+    let gateway = log
+        .lines()
+        .find(|l| l.contains("Myko gateway"))
+        .unwrap_or_else(|| panic!("no gateway line in the log:\n{log}"));
+    assert!(gateway.contains("/<secret>"), "{gateway}");
+    let hex_run = |l: &str| {
+        l.as_bytes()
+            .windows(32)
+            .any(|w| w.iter().all(u8::is_ascii_hexdigit))
+    };
+    assert!(!hex_run(gateway), "{gateway}");
 }
