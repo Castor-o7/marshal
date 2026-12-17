@@ -1479,7 +1479,7 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     ("restart-keeps-unread-mail-file", restart_keeps_unread_mail),
     ("operator-pause-stops-wakes", operator_pause_stops_wakes),
     ("resume-wakes-held-mail", resume_wakes_held_mail),
-    ("broadcast-never-wakes", broadcast_never_wakes),
+    ("broadcast-wakes", broadcast_wakes),
     ("wake-none-not-expected", wake_none_not_expected),
     ("armed-shows-its-wake-path", armed_shows_its_wake_path),
     ("mail-waiting-at-reconnect", mail_waiting_at_reconnect),
@@ -1796,18 +1796,41 @@ fn resume_wakes_held_mail(c: &mut Cell) -> Result<(), String> {
     Ok(())
 }
 
-/// Scenario 7: Broadcasts never wake anyone, and aren't injected either.
-fn broadcast_never_wakes(c: &mut Cell) -> Result<(), String> {
-    c.recipient_on_roster()?;
+/// Scenario 7: A broadcast to one of the session's own rooms wakes it as a DM
+/// does, once, and the next hook doesn't show it again; one to `everyone` stays
+/// ambient and wakes nothing (MAR-108).
+fn broadcast_wakes(c: &mut Cell) -> Result<(), String> {
+    let row = c.recipient_on_roster()?;
+    let room = match (row["project"].as_str(), row["operator"].as_str()) {
+        (Some(p), _) if !p.is_empty() => format!("project:{p}"),
+        (_, Some(o)) if !o.is_empty() => format!("op:{o}"),
+        _ => {
+            return Err(format!(
+                "precondition: the recipient has no project or operator room: {row}"
+            ));
+        }
+    };
+    c.harness.arm_idle();
+    let ambient = token("everyone");
+    c.sender.broadcast("everyone", &ambient)?;
+    if let Some(woke) = c.harness.wait_for_wake(QUIET_FOR) {
+        return Err(format!("woken by a broadcast to everyone: {woke:?}"));
+    }
+    // A quiet wait_for_wake ends the waiter, so park the session again.
     c.harness.arm_idle();
     let t = token("broadcast");
-    c.sender.broadcast("everyone", &t)?;
-    let woke = c.harness.wait_for_wake(QUIET_FOR);
-    if woke.is_some() {
-        return Err(format!("woken by a broadcast: {woke:?}"));
+    c.sender.broadcast(&room, &t)?;
+    let woke = c.harness.wait_for_wake(WAKE_WITHIN);
+    if !contains(&woke, &t) {
+        return Err(format!(
+            "not woken with the broadcast to {room}; woke with {woke:?}"
+        ));
+    }
+    if contains(&woke, &ambient) {
+        return Err(format!("the broadcast to everyone came with it: {woke:?}"));
     }
     if contains(&c.harness.busy_boundary(), &t) {
-        return Err("a broadcast was injected at the next hook".into());
+        return Err("the next hook showed the broadcast again".into());
     }
     Ok(())
 }

@@ -365,7 +365,7 @@ identity when you mean to reach the human through their most-active agent.
 | Tool | Effect |
 |---|---|
 | `send_message(to, body)` | Interrupt one peer by nickname, session id/prefix, or operator identity. |
-| `broadcast(to_room, body)` | Ambient room update; an `@mention` also directly interrupts that peer. |
+| `broadcast(to_room, body)` | Room update. In an `op:`, `project:` or ad-hoc room members get it as they get a direct message (it wakes an idle member); one to `everyone` wakes no one. An `@mention` sends that peer a direct ping in its place. |
 | `join_room(name)` / `leave_room(room)` | Create/join or leave an ad-hoc room. |
 | `set_status(text)` | Update this session's free-form status (the `current_task` field on the roster). |
 | `ack_messages(message_ids)` | Mark message ids read for this session. |
