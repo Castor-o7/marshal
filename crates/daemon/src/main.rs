@@ -161,7 +161,7 @@ async fn main() -> Result<()> {
     let plain_front = if tls {
         None
     } else {
-        Some(PlainFront::start(bind_addr).await?)
+        Some(PlainFront::start(bind_addr, hook_bind).await?)
     };
     let myko_bind = match (&tls_front, &plain_front) {
         (Some(front), _) => front.myko,
@@ -389,12 +389,17 @@ async fn main() -> Result<()> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     {
         let hook_ctx = Arc::new(server.ctx());
-        let hook_inner = tls_front.as_ref().map(|front| front.take_hook_listener());
+        let hook_inner = match (&tls_front, &plain_front) {
+            (Some(front), _) => Some(Ok(front.take_hook_listener())),
+            (None, Some(front)) => front.take_hook_listener(),
+            (None, None) => None,
+        };
         tokio::spawn(async move {
             let result = match hook_inner {
-                Some(listener) => {
+                Some(Ok(listener)) => {
                     daemon::http_listener::serve_until(listener, hook_ctx, stop_rx).await
                 }
+                Some(Err(e)) => Err(e),
                 None => daemon::http_listener::run_until(hook_bind, hook_ctx, stop_rx).await,
             };
             if let Err(e) = result {
@@ -449,10 +454,20 @@ struct PlainFront {
     public: SocketAddr,
     /// myko's loopback listener, behind `public`.
     myko: SocketAddr,
+    /// The hook listener, bound before myko's port is picked so the pick
+    /// can't land on it. A failed bind stays non-fatal, as it always was: the
+    /// hook task logs it.
+    hook_listener: std::sync::Mutex<Option<std::io::Result<tokio::net::TcpListener>>>,
 }
 
 impl PlainFront {
-    async fn start(bind: SocketAddr) -> Result<Self> {
+    async fn start(bind: SocketAddr, hook_bind: SocketAddr) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind(bind)
+            .await
+            .with_context(|| format!("marshal-daemon: binding {bind}"))?;
+        let public = listener.local_addr()?;
+        let hook_listener = tokio::net::TcpListener::bind(hook_bind).await;
+        // Both are held now, so a free port picked for myko is neither.
         let myko = match std::env::var("MARSHAL_MYKO_BIND") {
             Ok(_) => {
                 let myko = resolve_bind("MARSHAL_MYKO_BIND", DEFAULT_MYKO_BIND)?;
@@ -462,15 +477,19 @@ impl PlainFront {
             Err(_) => daemon::front::pick_loopback(bind.is_ipv6())
                 .context("marshal-daemon: a loopback port for myko")?,
         };
-        let listener = tokio::net::TcpListener::bind(bind)
-            .await
-            .with_context(|| format!("marshal-daemon: binding {bind}"))?;
-        let public = listener.local_addr()?;
         tokio::spawn(async move {
             daemon::tls::wait_for_upstream(myko).await;
             daemon::front::serve_plain(listener, myko).await;
         });
-        Ok(Self { public, myko })
+        Ok(Self {
+            public,
+            myko,
+            hook_listener: std::sync::Mutex::new(Some(hook_listener)),
+        })
+    }
+
+    fn take_hook_listener(&self) -> Option<std::io::Result<tokio::net::TcpListener>> {
+        self.hook_listener.lock().ok()?.take()
     }
 }
 
