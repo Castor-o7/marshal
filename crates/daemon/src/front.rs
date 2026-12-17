@@ -190,6 +190,53 @@ pub fn paths() -> &'static Paths {
     })
 }
 
+/// `line` with myko's secret paths replaced by `/<secret>` (MAR-107). myko
+/// names both in its startup line, and a debug or error line could echo one;
+/// the log writer runs every line through this, so the journal never holds them.
+pub fn redact(line: &str) -> std::borrow::Cow<'_, str> {
+    let p = paths();
+    if !line.contains(&p.inner_ws[1..]) && !line.contains(&p.inner_mcp[1..]) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    // The bare 32 hex digits, so a path printed without its slash goes too.
+    std::borrow::Cow::Owned(
+        line.replace(&p.inner_ws[1..], "<secret>")
+            .replace(&p.inner_mcp[1..], "<secret>"),
+    )
+}
+
+/// A log writer that runs each formatted line through [`redact`] on its way to
+/// stderr. tracing's formatter makes one writer per event and drops it after,
+/// so each event is written whole, once.
+pub struct RedactingStderr;
+
+pub struct RedactingLine(Vec<u8>);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RedactingStderr {
+    type Writer = RedactingLine;
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingLine(Vec::with_capacity(256))
+    }
+}
+
+impl std::io::Write for RedactingLine {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for RedactingLine {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let text = String::from_utf8_lossy(&self.0);
+        let _ = std::io::stderr().lock().write_all(redact(&text).as_bytes());
+    }
+}
+
 /// `buf`'s request line with its target's path `public` replaced by `inner`,
 /// the query kept; the rest of `buf` as it was. Only called on a head that
 /// passed [`check_myko`], whose path is `public`.
@@ -393,6 +440,28 @@ mod tests {
         }
         assert_ne!(p.inner_ws, p.inner_mcp);
         assert_ne!(p.inner_ws, p.public_ws);
+    }
+
+    #[test]
+    fn redaction_removes_both_secrets_with_or_without_the_slash() {
+        let p = paths();
+        let line = format!(
+            "Myko gateway: ws://127.0.0.1:1{} | MCP: {} and bare {}",
+            p.inner_ws,
+            p.inner_mcp,
+            &p.inner_ws[1..]
+        );
+        let out = redact(&line);
+        assert!(!out.contains(&p.inner_ws[1..]), "{out}");
+        assert!(!out.contains(&p.inner_mcp[1..]), "{out}");
+        assert_eq!(
+            out,
+            "Myko gateway: ws://127.0.0.1:1/<secret> | MCP: /<secret> and bare <secret>"
+        );
+        assert!(matches!(
+            redact("nothing here"),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]

@@ -972,7 +972,12 @@ fn init_logging() {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_ansi(false).with_writer(std::io::stderr))
+        .with(
+            fmt::layer()
+                .with_ansi(false)
+                // MAR-107: no line carries myko's secret paths (MAR-102).
+                .with_writer(daemon::front::RedactingStderr),
+        )
         .init();
 }
 
