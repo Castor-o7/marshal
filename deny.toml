@@ -26,9 +26,6 @@ ignore = [
   # Unmaintained, not vulnerable: compile-time macros under leptos (web UI).
   { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained proc macro under leptos, compile time only" },
   { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2: unmaintained proc macro under leptos, compile time only" },
-  # Unmaintained, not vulnerable: only myko's optional TypeScript code generation
-  # (the entities crate's `ts-export` feature) pulls it in; no binary uses it.
-  { id = "RUSTSEC-2026-0249", reason = "smartstring: only under myko's optional codegen-ts feature, not in any binary" },
   # chrono 0.4.45 is unmaintained (informational, 2026-09-14), and there's no
   # safe upgrade. This is an unmaintained notice, not a vulnerability: no flaw
   # is reported in the code Marshal runs. Marshal uses chrono directly, for
