@@ -667,3 +667,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `MykoServer::run_with_socket(TcpSocket)`, so `run()` keeps myko#33's late `listen`.
 - [x] **MAR-22: Later: Keep windows-cross-check within its time limit.** From MUS-91. Done when: the
   job finishes under its limit on 10 consecutive fork runs.
+- [ ] **MAR-106: Later: The roster's liveness fields say what they measure.** From the 0xF triage (item 18;
+  chipper-chipmunk finding 7): `last_activity_at`'s doc claimed periodic heartbeats, which don't exist, and a
+  consumer measuring effort from `last_tool` or `pid` reads the shim. Done when: the docs on `Session.pid`,
+  `last_activity_at`, `last_tool` and `last_tool_at` and in `shim/src/activity.rs` say that they cover requests the
+  agent sends the shim and Marshal's own tools only, and that `pid` is the shim's. The rest of findings 7 and 8
+  (an `agent_pid`, `project` and `git_branch` from the agent's live cwd, an age on `current_task`) are entity
+  changes, left for their own stories.

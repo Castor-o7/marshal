@@ -2,6 +2,10 @@
 //! (`Session.last_activity_at`, `last_tool`, `last_tool_at`): the shim
 //! has a periodic 5s flusher that reads these atomics + the last-tool
 //! mutex and pushes them upstream via the auto-generated setters.
+//!
+//! What they measure: requests the agent sends this shim, and the Marshal tools among them.
+//! The agent's shell, editor and other tools never reach the shim, so these say when the agent
+//! last talked to Marshal, not when it last worked.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
