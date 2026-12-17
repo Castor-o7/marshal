@@ -294,7 +294,10 @@ mod tests {
     #[test]
     fn a_recorded_tool_result_holding_an_inbox_block_is_not_delivery() {
         let line = RECORDED_TOOL_RESULT.trim().replace("{ID}", A);
-        assert!(line.contains(&format!(r#"ids=\"{A}\""#)), "fixture names the id");
+        assert!(
+            line.contains(&format!(r#"ids=\"{A}\""#)),
+            "fixture names the id"
+        );
         assert!(seen_in(&line, &ids(&[A])).is_empty(), "{line}");
     }
 

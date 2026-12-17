@@ -830,9 +830,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
 dependencies = [
  "percent-encoding",
  "time",
@@ -1698,9 +1698,9 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-daemon"
-version = "0.58.1"
+version = "0.61.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -3003,7 +3003,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-entities"
-version = "0.58.1"
+version = "0.61.0"
 dependencies = [
  "base64",
  "chrono",
@@ -3018,8 +3018,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "marshal-launch"
+version = "0.61.0"
+dependencies = [
+ "anyhow",
+ "gethostname",
+ "hyphae",
+ "marshal-entities",
+ "myko",
+ "myko-server",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "marshal-launch-ssh"
+version = "0.61.0"
+dependencies = [
+ "anyhow",
+ "marshal-launch",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "marshal-shim"
-version = "0.58.1"
+version = "0.61.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3049,7 +3078,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-tui"
-version = "0.58.1"
+version = "0.61.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3066,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-ui"
-version = "0.58.1"
+version = "0.61.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
@@ -4972,9 +5001,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -6209,9 +6238,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
