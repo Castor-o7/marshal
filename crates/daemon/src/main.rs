@@ -468,10 +468,22 @@ struct PlainFront {
 
 impl PlainFront {
     async fn start(bind: SocketAddr, hook_bind: SocketAddr) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind(bind)
-            .await
+        // Bound now, so a taken port stops startup, but listening only once
+        // myko answers: until then a connection is refused, as it was when
+        // myko's own listener was the public one. Accepting early would let a
+        // client in (and a restart's supervisor call it up) before Postgres is
+        // caught up and writes are persisted.
+        let socket = if bind.is_ipv6() {
+            tokio::net::TcpSocket::new_v6()
+        } else {
+            tokio::net::TcpSocket::new_v4()
+        }?;
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        socket
+            .bind(bind)
             .with_context(|| format!("marshal-daemon: binding {bind}"))?;
-        let public = listener.local_addr()?;
+        let public = socket.local_addr()?;
         let hook_listener = tokio::net::TcpListener::bind(hook_bind).await;
         // Both are held now, so a free port picked for myko is neither.
         let myko = match std::env::var("MARSHAL_MYKO_BIND") {
@@ -485,7 +497,14 @@ impl PlainFront {
         };
         tokio::spawn(async move {
             daemon::tls::wait_for_upstream(myko).await;
-            daemon::front::serve_plain(listener, myko).await;
+            match socket.listen(1024) {
+                Ok(listener) => daemon::front::serve_plain(listener, myko).await,
+                Err(e) => {
+                    // No public port, no daemon: exit, so the service restarts.
+                    log::error!("[front] can't listen on {public}: {e}");
+                    std::process::exit(1);
+                }
+            }
         });
         Ok(Self {
             public,
