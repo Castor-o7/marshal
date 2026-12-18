@@ -16,7 +16,8 @@
 //!   is fine.
 //! - A command naming a session must name one the caller holds: `asSession`
 //!   on SendMessage, BroadcastMessage, ReadMessages, AckMessages, JoinRoom and
-//!   LeaveRoom, `id` on every `SetSession*` setter, and `id` on myko's
+//!   LeaveRoom, `id` on every `SetSession*` setter and on `LeaveSession`
+//!   (MAR-143; the binding goes once its row has), and `id` on myko's
 //!   generated `DeleteSession` and every id in `DeleteSessions` (MAR-141). A
 //!   delete releases what it names, as a client's `Session` DEL does.
 //! - A client event writing another session's row: a `Session` DEL, a
@@ -256,7 +257,7 @@ impl<A: Authorizer> SessionBinding<A> {
             }
             return Ok(());
         }
-        if operation.starts_with("SetSession")
+        if (operation.starts_with("SetSession") || operation == "LeaveSession")
             && let Some(id) = field("id")
         {
             self.table.must_own(who, id)?;
@@ -687,6 +688,39 @@ mod tests {
                 command("DeleteSession", &json!({ "id": "revoked" }))
             ),
             Err(AuthError::Forbidden)
+        );
+    }
+
+    #[test]
+    fn a_principal_leaves_only_as_a_session_it_holds() {
+        // MAR-143: LeaveSession is checked like a setter. Its binding goes
+        // once the row has (the daemon's after-leave steps), not here.
+        let binding = SessionBinding::new(AllowAll, None);
+        let alice = identity("alice");
+        let bob = identity("bob");
+        assert!(
+            binding
+                .authorize(&alice, command("RegisterSession", &register("s1")))
+                .is_ok()
+        );
+        let leave = json!({ "id": "s1" });
+        assert_eq!(
+            binding.authorize(&bob, command("LeaveSession", &leave)),
+            Err(AuthError::Forbidden)
+        );
+        assert_eq!(
+            binding.authorize_anonymous(command("LeaveSession", &leave)),
+            Err(AuthError::Forbidden)
+        );
+        assert!(
+            binding
+                .authorize(&alice, command("LeaveSession", &leave))
+                .is_ok()
+        );
+        assert_eq!(
+            binding.table().owner_of("s1").as_deref(),
+            Some(principal_key(&alice.principal).as_str()),
+            "authorising isn't leaving: the command may still fail"
         );
     }
 

@@ -46,3 +46,15 @@ pub fn delete_if(
         _ => Ok(false),
     }
 }
+
+/// What follows a client's `LeaveSession` (MAR-143), as at a hook's session
+/// end: it can be taken over by its successor, its binding goes, its waits
+/// end, and its standing offers are dropped (the mail stays unread for it or
+/// its successor). Installed by [`crate::link`].
+pub fn after_leave(cmd_ctx: &myko::command::CommandContext, id: &str) {
+    crate::succession::record_removed(id, chrono::Utc::now().timestamp_millis());
+    crate::auth::session_binding::release(id);
+    crate::hooks::end_all_waits(cmd_ctx, id);
+    crate::hooks::drop_offers(cmd_ctx, id);
+    log::info!("[session] {id} left the roster (LeaveSession)");
+}

@@ -596,6 +596,57 @@ session_setters! {
     SetSessionWaiterUnreachableSince { waiter_unreachable_since: Option<i64> } => |v| v;
 }
 
+/// A client takes its own session off the roster (MAR-143): the shim on a
+/// clean exit and on id drift, the web console going offline, the agent
+/// plugins when a session ends. The row is deleted under the Session write
+/// lock, so a setter that read it first can't write it back, and the
+/// daemon's [`install_leave`] steps follow (its binding, its waits, its
+/// offers), as at a hook's session end. An id with no row is a no-op, so a
+/// retry is safe. Under auth the caller must hold the session; in plain mode,
+/// as for every command, it isn't checked. A daemon from before this answers
+/// "Command handler not found: LeaveSession": fall back to `DeleteSession`.
+#[myko::myko_command]
+#[myko_scope(Session, write)]
+pub struct LeaveSession {
+    pub id: SessionId,
+}
+
+/// What the daemon does after a [`LeaveSession`] deleted a row.
+#[cfg(not(target_arch = "wasm32"))]
+pub type LeaveSteps = dyn Fn(&CommandContext, &str) + Send + Sync;
+
+#[cfg(not(target_arch = "wasm32"))]
+static LEAVE_STEPS: std::sync::OnceLock<Arc<LeaveSteps>> = std::sync::OnceLock::new();
+
+/// Install the daemon's after-leave steps. Once; a later call changes nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_leave(steps: Arc<LeaveSteps>) {
+    let _ = LEAVE_STEPS.set(steps);
+}
+
+impl myko::command::CommandHandler for LeaveSession {
+    #[cfg(target_arch = "wasm32")]
+    fn execute(self, _ctx: CommandContext) -> Result<(), CommandError> {
+        unreachable!("LeaveSession is server-only")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let left = {
+            let _writes = lock_session_writes();
+            let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
+            match sessions.iter().find(|s| s.id == self.id) {
+                Some(row) => ctx.emit_del(&**row).map(|()| true)?,
+                None => false,
+            }
+        };
+        if left && let Some(steps) = LEAVE_STEPS.get() {
+            steps(&ctx, &self.id.0);
+        }
+        Ok(())
+    }
+}
+
 /// How old a session's status is, in whole seconds as of `now_ms` (MAR-118), or `None` with no
 /// status or no stamp (a row from before MAR-118). Never negative.
 pub fn status_age_s(session: &Session, now_ms: i64) -> Option<i64> {
