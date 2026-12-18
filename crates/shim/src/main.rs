@@ -1014,12 +1014,13 @@ async fn serve() -> Result<()> {
                 // project and its room. Looked at again each tick, a stat.
                 if row_cwd != previous && std::path::Path::new(&row_cwd).is_dir() {
                     let at = row_cwd.clone();
-                    let top = tokio::task::spawn_blocking(move || repo_toplevel(&at))
-                        .await
-                        .unwrap_or(None);
+                    let (top, project) = tokio::task::spawn_blocking(move || {
+                        (repo_toplevel(&at), repo_project(&at))
+                    })
+                    .await
+                    .unwrap_or((None, None));
                     followed_head = top.as_deref().and_then(resolve_git_head_dir);
                     *followed_for_publish.lock().unwrap() = row_cwd.clone();
-                    let project = top.as_deref().and_then(project_of_toplevel);
                     log::info!("[marshal-shim] the agent moved to {row_cwd} (project {project:?})");
                     if let Ok(mut s) = session_for_publish.lock() {
                         // A re-registration carries the place the agent is now.
@@ -1762,13 +1763,55 @@ fn repo_toplevel(cwd: &str) -> Option<String> {
     (!top.is_empty()).then(|| top.to_string())
 }
 
-/// A project's name from its working tree's root: the root's basename.
-fn project_of_toplevel(toplevel: &str) -> Option<String> {
-    std::path::Path::new(toplevel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+/// The project `cwd` is in: its repository's name, the same from every linked
+/// worktree of it (MAR-156). A worktree folder named for a story (`mar-153`,
+/// `rally-chipper-x`) used to read as a project of its own, with a room of its
+/// own, apart from the repository's. Found from `git rev-parse --git-common-dir`,
+/// which every worktree of a repository shares; local, so the same for a fork.
+/// `None` outside a repository.
+fn repo_project(cwd: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let common = String::from_utf8(out.stdout).ok()?;
+    project_of_common_dir(common.trim())
+}
+
+/// A repository's name from its common git directory:
+/// - `<repo>/.git`, a checkout or any of its linked worktrees: `<repo>`'s name;
+/// - `<super>/.git/modules/<name>`, a submodule: `<name>`;
+/// - `<name>.git` or `<name>`, a bare repository: `<name>`.
+fn project_of_common_dir(common: &str) -> Option<String> {
+    let path = std::path::Path::new(common);
+    let name = |p: &std::path::Path| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let last = name(path)?;
+    if last == ".git" {
+        return path.parent().and_then(name);
+    }
+    if path
+        .parent()
+        .and_then(name)
+        .is_some_and(|parent| parent == "modules")
+        && path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(name)
+            .is_some_and(|grand| grand == ".git")
+    {
+        return Some(last);
+    }
+    let bare = last.strip_suffix(".git").unwrap_or(&last);
+    (!bare.is_empty()).then(|| bare.to_string())
 }
 
 /// The branch a HEAD file names, read without spawning `git` (MAR-153: the
@@ -1825,11 +1868,12 @@ fn detect_git_branch(cwd: &str) -> Option<String> {
     }
 }
 
-/// Resolve the project name for this session — the basename of the
-/// git repo root containing `cwd`. `None` when `cwd` isn't inside a
-/// git repo. Anchors the daemon's `project:<basename>` auto-room.
+/// Resolve the project name for this session: its repository's name, the
+/// same from any linked worktree of it ([`repo_project`], MAR-156). `None`
+/// when `cwd` isn't inside a git repo. Anchors the daemon's
+/// `project:<name>` auto-room.
 fn detect_project_basename(cwd: &str) -> Option<String> {
-    repo_toplevel(cwd).as_deref().and_then(project_of_toplevel)
+    repo_project(cwd)
 }
 
 /// Log a setter the daemon refused or never answered, without holding up the
@@ -2044,8 +2088,8 @@ mod tests {
     use super::{
         DEFAULT_DAEMON_ADDRESS, PlaceChanges, ROSTER_MISS_TICKS, default_current_task,
         detect_git_branch, first_daemon_address, followed_current_task, head_branch, place_changes,
-        project_of_toplevel, registered_on_roster, repo_toplevel, resolve_git_head_dir,
-        roster_miss_step,
+        project_of_common_dir, registered_on_roster, repo_project, repo_toplevel,
+        resolve_git_head_dir, roster_miss_step,
     };
     use marshal_entities::{Session, SessionId};
     use std::process::Command;
@@ -2316,9 +2360,14 @@ mod tests {
             std::fs::canonicalize(&top).unwrap(),
             std::fs::canonicalize(&wt).unwrap()
         );
+        // MAR-156: the worktree reads as its repository, not as its folder.
         assert_eq!(
-            project_of_toplevel(&top).as_deref(),
-            Some("rally-chipper-x")
+            repo_project(sub.to_str().unwrap()).as_deref(),
+            Some("rally")
+        );
+        assert_eq!(
+            repo_project(main.to_str().unwrap()).as_deref(),
+            Some("rally")
         );
         let head = resolve_git_head_dir(&top).expect("the worktree's git dir");
         assert_eq!(head_branch(&head).as_deref(), Some("ral-9"));
@@ -2330,7 +2379,36 @@ mod tests {
         git(&["checkout", "-q", "--detach"], &wt);
         assert_eq!(head_branch(&head), None);
         assert_eq!(repo_toplevel(tmp.to_str().unwrap()), None);
+        assert_eq!(repo_project(tmp.to_str().unwrap()), None);
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// MAR-156: a repository's name from its common git directory, for a
+    /// checkout, a linked worktree, a submodule and a bare repository.
+    #[test]
+    fn a_project_is_named_from_the_common_git_dir() {
+        assert_eq!(
+            project_of_common_dir("/home/j/src/rally/.git").as_deref(),
+            Some("rally")
+        );
+        assert_eq!(
+            project_of_common_dir("/home/j/src/marshal/.git/modules/myko").as_deref(),
+            Some("myko")
+        );
+        assert_eq!(
+            project_of_common_dir("/srv/git/marshal.git").as_deref(),
+            Some("marshal")
+        );
+        assert_eq!(
+            project_of_common_dir("/srv/git/marshal").as_deref(),
+            Some("marshal")
+        );
+        // A folder that only happens to be called modules isn't a submodule.
+        assert_eq!(
+            project_of_common_dir("/srv/modules/tools.git").as_deref(),
+            Some("tools")
+        );
+        assert_eq!(project_of_common_dir("/"), None);
     }
 
     fn git(args: &[&str], cwd: &std::path::Path) {

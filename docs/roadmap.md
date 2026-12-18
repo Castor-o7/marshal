@@ -1009,3 +1009,9 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   machine the third went through. (The first diagnosis, a 30 s refill, misread the format.) Done when: the refill is the longest an allowance allows (`2/1`, 60 s), the three tells start together so
   only the spread of their arrivals has to fit in it, exactly one of the three is refused (whichever it is) with its
   reason, and a run that took longer than the refill says so instead of claiming the limit failed.
+- [ ] **MAR-156: A linked worktree's project is its main repository's name, not the worktree folder's.** From the
+  watchman's read of MAR-153: `project` was the checkout toplevel's basename, so a worktree named for a story
+  (`mar-153`, `rally-chipper-x`) read as a project of its own, in a room of its own, and since MAR-153 a session left
+  the repository's room when it moved into one. Done when: the shim names the project from `git rev-parse
+  --git-common-dir` (local, the same for a fork): a checkout or any of its linked worktrees reads as the repository,
+  a submodule as itself, a bare repository without its `.git`; tested on a real linked worktree from a subdirectory.
