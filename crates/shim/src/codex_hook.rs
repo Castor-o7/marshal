@@ -178,8 +178,12 @@ pub fn watch(session_id: &str, base_override: Option<&str>, once: bool) {
     wait_for_mail(
         session_id,
         &cwd,
-        base_override,
-        once,
+        &|| resolve_base(base_override),
+        if once {
+            Waiter::WatchOnce
+        } else {
+            Waiter::Watch
+        },
         parent_pid(),
         None,
         |resp| write_watch_events(&mut std::io::stdout().lock(), resp),
@@ -226,8 +230,8 @@ pub fn wait_hook(base_override: Option<&str>) {
     let delivered = wait_for_mail(
         sid,
         cwd,
-        base_override,
-        true,
+        &|| resolve_base(base_override),
+        Waiter::Hook,
         parent,
         transcript.as_deref(),
         |resp| {
@@ -245,19 +249,161 @@ fn acquire_waiter_lock(
     deadline: Instant,
     parent: Option<u32>,
 ) -> Option<std::fs::File> {
-    loop {
+    let mut asked = false;
+    let lock = loop {
         if parent_pid() != parent {
-            return None;
+            break None;
         }
         if let Some(lock) = waiter_lock(session_id) {
-            return Some(lock);
+            break Some(lock);
         }
-        let remaining = deadline.checked_duration_since(Instant::now())?;
+        // A holder that can't reach its daemon may be polling an address that
+        // has since been corrected, or one this waiter resolves differently:
+        // ask it to hand over rather than leave the session unwakeable for as
+        // long as it lives (MAR-114). A healthy holder isn't asked.
+        if !asked && holder_is_failing(session_id) {
+            asked = request_yield(session_id);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break None;
+        };
         if remaining.is_zero() {
-            return None;
+            break None;
         }
         std::thread::sleep(LOCK_RETRY.min(remaining));
+    };
+    if asked {
+        // Answered (it handed over) or not (this one gives up): either way the
+        // request is done, and a later holder mustn't act on it.
+        withdraw_yield(session_id);
     }
+    lock
+}
+
+/// `waiter-<session>.<suffix>`, beside the waiter lock.
+fn waiter_marker(session_id: &str, suffix: &str) -> Option<std::path::PathBuf> {
+    crate::config_file_candidates(&format!("waiter-{session_id}.{suffix}"))
+        .into_iter()
+        .next()
+}
+
+/// The holder writes this while its polls fail, with when they began (unix
+/// ms), and removes it once one succeeds.
+fn failing_marker(session_id: &str) -> Option<std::path::PathBuf> {
+    waiter_marker(session_id, "failing")
+}
+
+/// A newer waiter writes this to ask a failing holder to hand over.
+fn yield_marker(session_id: &str) -> Option<std::path::PathBuf> {
+    waiter_marker(session_id, "yield")
+}
+
+/// Since when (unix ms) this session's Claude waiter hasn't reached its daemon,
+/// from its failing marker; `None` while it reaches it, or has no waiter. The
+/// MCP shim declares it on the session (MAR-114), since a waiter that can't
+/// reach the daemon can't say so itself.
+pub(crate) fn waiter_failing_since(session_id: &str) -> Option<i64> {
+    std::fs::read_to_string(failing_marker(session_id)?)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn holder_is_failing(session_id: &str) -> bool {
+    failing_marker(session_id).is_some_and(|p| p.exists())
+}
+
+fn request_yield(session_id: &str) -> bool {
+    let Some(path) = yield_marker(session_id) else {
+        return false;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(path, std::process::id().to_string()).is_ok()
+}
+
+fn yield_requested(session_id: &str) -> bool {
+    yield_marker(session_id).is_some_and(|p| p.exists())
+}
+
+fn withdraw_yield(session_id: &str) {
+    if let Some(path) = yield_marker(session_id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// Record that this session's waiter can't reach its daemon, keeping the time
+/// it first couldn't if a waiter before this one already recorded it, and
+/// return how long that has been.
+fn note_failing(session_id: &str) -> Duration {
+    let Some(path) = failing_marker(session_id) else {
+        return Duration::ZERO;
+    };
+    let now = now_ms();
+    if let Some(since) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.trim().parse::<u128>().ok())
+    {
+        return Duration::from_millis(now.saturating_sub(since).try_into().unwrap_or(u64::MAX));
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, now.to_string());
+    Duration::ZERO
+}
+
+/// A poll got through: the session's waiter can reach its daemon again, and a
+/// later outage may be told about afresh.
+fn note_reached(session_id: &str) {
+    for path in [failing_marker(session_id), unreachable_marker(session_id)]
+        .into_iter()
+        .flatten()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn unreachable_marker(session_id: &str) -> Option<std::path::PathBuf> {
+    crate::config_file_candidates(&format!("unreachable-{session_id}"))
+        .into_iter()
+        .next()
+}
+
+/// Whether this session hasn't yet been told its daemon is out of reach,
+/// recording that it now has. Says no if the marker can't be written, as
+/// [`refusal_is_new`] does.
+fn unreachable_is_new(session_id: &str) -> bool {
+    let Some(path) = unreachable_marker(session_id) else {
+        return false;
+    };
+    if path.exists() {
+        return false;
+    }
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        return false;
+    }
+    std::fs::write(&path, "").is_ok()
+}
+
+/// How long a waiter goes without reaching its daemon before it tells the
+/// session, once: `MARSHAL_UNREACHABLE_NOTICE_SECS`, else three minutes. Long
+/// enough that a daemon restart or a laptop waking up says nothing.
+fn unreachable_notice_after() -> Duration {
+    std::env::var("MARSHAL_UNREACHABLE_NOTICE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(UNREACHABLE_NOTICE, Duration::from_secs)
 }
 
 /// Take this session's waiter lock, or `None` if another waiter holds it.
@@ -277,18 +423,32 @@ fn waiter_lock(session_id: &str) -> Option<std::fs::File> {
     Some(file)
 }
 
+/// Which kind of waiter is polling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waiter {
+    /// `watch`, under Claude's Monitor: runs until killed.
+    Watch,
+    /// `watch --once`, as a background command: exits after one delivery.
+    WatchOnce,
+    /// The Claude wait hook: exits after one delivery, and holds the session's
+    /// waiter lock, so only it records failing and hands over (MAR-114).
+    Hook,
+}
+
 /// Long-poll `/hook/wait`, handing each delivery to `deliver` and then acking it.
 /// Returns true after the first delivery when `once`, and false if the parent
 /// went away first. Without `once` it runs until killed or orphaned.
 fn wait_for_mail(
     session_id: &str,
     cwd: &str,
-    base_override: Option<&str>,
-    once: bool,
+    resolve: &dyn Fn() -> String,
+    kind: Waiter,
     parent: Option<u32>,
     transcript: Option<&std::path::Path>,
     mut deliver: impl FnMut(&str) -> std::io::Result<()>,
 ) -> bool {
+    let once = kind != Waiter::Watch;
+    let locked = kind == Waiter::Hook;
     // A one-shot waiter only notices its parent is gone between polls, and until
     // then it could take mail for a closed session, so it polls more often.
     let wait = if once { ONCE_WAIT } else { WATCH_WAIT };
@@ -300,7 +460,7 @@ fn wait_for_mail(
         wait.as_secs(),
         identity_q()
     );
-    let base = resolve_base(base_override);
+    let mut base = resolve();
     // The daemon answers within `WATCH_WAIT`; the read timeout only has to
     // outlast it, so a daemon that vanished mid-wait is noticed.
     let timeout = poll_timeout(wait);
@@ -310,9 +470,28 @@ fn wait_for_mail(
     // After the daemon says it's stopping, stay quiet about it being unreachable
     // until this deadline, since that's expected while it restarts.
     let mut restart_quiet_until: Option<std::time::Instant> = None;
+    // Whether the last poll failed, so the address is worth resolving again.
+    let mut last_failed = false;
+    // When this process's polls began failing. A lock holder (`locked`) shares
+    // it with the session's later waiters through the failing marker instead,
+    // and only it may be asked to hand over: `watch` holds no lock.
+    let mut failing_since: Option<Instant> = None;
     loop {
         if parent_pid() != parent {
             return false;
+        }
+        // The address was read when this waiter started. If it was wrong then
+        // (the daemon's host moved, and its config was fixed only later), a
+        // waiter that kept it would retry it for as long as its session lives
+        // (MAR-114). After a failure, read it again.
+        if last_failed {
+            let now = resolve();
+            if now != base {
+                eprintln!(
+                    "marshal-shim watch: the daemon's hook address is now {now} (was {base})"
+                );
+                base = now;
+            }
         }
         if superseded(session_id, parent) {
             log::info!(
@@ -326,6 +505,13 @@ fn wait_for_mail(
         match post(&path, &body, timeout) {
             Ok(reply) => {
                 failing = None;
+                // Also when an earlier waiter for this session was the one
+                // failing, and this one took over.
+                if locked && (last_failed || holder_is_failing(session_id)) {
+                    note_reached(session_id);
+                }
+                last_failed = false;
+                failing_since = None;
                 clear_refusal(session_id);
                 if reply.restarting {
                     restart_quiet_until = Some(std::time::Instant::now() + RESTART_QUIET);
@@ -380,6 +566,7 @@ fn wait_for_mail(
                 }
             }
             Err(failure) => {
+                last_failed = true;
                 // A refusal won't clear by itself, so tell the session once per
                 // cause, on the path it reads: Monitor ignores a watcher's stderr.
                 // A new waiter or re-armed watcher mustn't tell it again, or
@@ -400,11 +587,56 @@ fn wait_for_mail(
                 }
                 let restarting =
                     restart_quiet_until.is_some_and(|until| std::time::Instant::now() < until);
-                if failing != Some(failure) && !once && !restarting {
-                    eprintln!("marshal-shim watch: {failure}; retrying");
+                if failing != Some(failure) && !restarting {
+                    eprintln!("marshal-shim watch: {failure} at {base}; retrying");
                     failing = Some(failure);
                 }
-                std::thread::sleep(WATCH_RETRY);
+                // Out of reach, not refused: say so once, after long enough
+                // that a restart or a laptop waking up doesn't count, instead
+                // of retrying silently for as long as the session lives
+                // (MAR-114). The time is shared with this session's earlier
+                // waiters, so a Stop that starts a new one doesn't reset it.
+                if !failure.is_refusal() && !restarting {
+                    let out_for = if locked {
+                        note_failing(session_id)
+                    } else {
+                        failing_since.get_or_insert_with(Instant::now).elapsed()
+                    };
+                    if out_for >= unreachable_notice_after()
+                        && (if locked {
+                            unreachable_is_new(session_id)
+                        } else {
+                            refusal_is_new(session_id, failure)
+                        })
+                    {
+                        if deliver(&format!(
+                            "Marshal can't reach its daemon at {base} ({failure}) and hasn't for {} min, so mail for this session can't wake it. Check the daemon address (`marshal-shim doctor`) and tell your operator. This notice won't repeat.",
+                            out_for.as_secs() / 60
+                        ))
+                        .is_err()
+                        {
+                            return false;
+                        }
+                        if once {
+                            return true;
+                        }
+                    }
+                }
+                // A newer waiter for this session asked to take over: hand it
+                // the lock, checking while backing off so it needn't wait long.
+                let until = Instant::now() + WATCH_RETRY;
+                loop {
+                    if locked && yield_requested(session_id) {
+                        eprintln!(
+                            "marshal-shim watch: a newer waiter for this session is taking over"
+                        );
+                        return false;
+                    }
+                    let Some(left) = until.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    std::thread::sleep(LOCK_RETRY.min(left));
+                }
             }
         }
     }
@@ -583,6 +815,7 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_RETRY: Duration = Duration::from_secs(1);
 const POLL_RESPONSE_GRACE: Duration = Duration::from_secs(30);
 const TAKEOVER_SLACK: Duration = Duration::from_secs(5);
+const UNREACHABLE_NOTICE: Duration = Duration::from_secs(180);
 
 fn poll_timeout(wait: Duration) -> Duration {
     wait + POLL_RESPONSE_GRACE
@@ -998,6 +1231,93 @@ mod tests {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-')),
             "{name}"
         );
+    }
+
+    /// Serve one hook request with `reply`, after reading all of it.
+    fn one_reply(reply: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if got.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        });
+        base
+    }
+
+    /// A port nothing listens on.
+    fn dead_base() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    #[test]
+    fn a_waiter_reads_a_corrected_address_after_a_failed_poll() {
+        // MAR-114: a1's waiter started while its config named the daemon's old
+        // address, and kept polling it after the config was fixed.
+        let stale = dead_base();
+        let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>";
+        let good = one_reply(inbox);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let calls = std::cell::Cell::new(0);
+            let resolve = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    stale.clone()
+                } else {
+                    good.clone()
+                }
+            };
+            let mut delivered = Vec::new();
+            let woke = wait_for_mail(
+                "mar-114-unit",
+                "/tmp/x",
+                &resolve,
+                Waiter::WatchOnce,
+                parent_pid(),
+                None,
+                |resp| {
+                    delivered.push(resp.to_string());
+                    Ok(())
+                },
+            );
+            let _ = tx.send((woke, delivered, calls.get()));
+        });
+        // Without the fix the waiter retries the stale address forever.
+        let (woke, delivered, calls) = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the waiter kept polling the stale address");
+        assert!(woke);
+        assert_eq!(delivered, vec![inbox.to_string()]);
+        assert!(calls >= 2, "the address was never read again");
     }
 
     #[test]

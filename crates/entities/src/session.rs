@@ -81,6 +81,7 @@ mod tests {
             current_task_at: None,
             shim_version: None,
             shim_commit: None,
+            waiter_unreachable_since: None,
             harness: None,
             identity: None,
         };
@@ -125,6 +126,7 @@ mod tests {
             current_task_at: None,
             shim_version: None,
             shim_commit: None,
+            waiter_unreachable_since: None,
             harness: None,
             identity: None,
         };
@@ -168,6 +170,7 @@ mod tests {
             current_task_at: None,
             shim_version: None,
             shim_commit: None,
+            waiter_unreachable_since: None,
             harness: None,
             identity: None,
         };
@@ -376,6 +379,16 @@ pub struct Session {
     /// (`MARSHAL_BUILD_COMMIT` at compile time, MAR-119). `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shim_commit: Option<String>,
+
+    /// Since when (unix ms) this session's Claude wait hook hasn't reached the
+    /// daemon (MAR-114): its waiter's polls fail, so a message can't wake the
+    /// session, though its MCP shim (another port, another path) is still
+    /// connected and declares this. `None` while the waiter reaches the daemon,
+    /// and for harnesses without one. Declared, from the waiter's marker file.
+    /// The roster shows such a session's wake as `unreachable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[myko_setter]
+    pub waiter_unreachable_since: Option<i64>,
 
     /// Which agent harness runs this session: `claude`, `codex`, `pi`,
     /// `opencode` or `prime-agent`. Declared. Part of the identity key a
@@ -646,6 +659,7 @@ mod status_age_tests {
             current_task_at: at,
             shim_version: None,
             shim_commit: None,
+            waiter_unreachable_since: None,
             harness: None,
             identity: None,
         }

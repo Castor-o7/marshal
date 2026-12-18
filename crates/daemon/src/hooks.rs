@@ -636,6 +636,7 @@ fn register_hook_session_unchecked(
                 current_task_at: None,
                 shim_version: None,
                 shim_commit: None,
+                waiter_unreachable_since: None,
                 harness,
                 identity,
             },
@@ -856,6 +857,7 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
         current_task_at: None,
         shim_version: None,
         shim_commit: None,
+        waiter_unreachable_since: None,
         harness: None,
         identity: None,
     };

@@ -861,6 +861,7 @@ mod tests {
             current_task_at: None,
             shim_version: None,
             shim_commit: None,
+            waiter_unreachable_since: None,
             harness: Some(harness.into()),
             identity: None,
         }
