@@ -934,13 +934,25 @@ async fn serve() -> Result<()> {
                 // outage); "unregistered" when the roster is populated but we're absent
                 // — the send-blocked state a passive reader can't otherwise see. The
                 // file mtime (rewritten here every tick) is the "shim alive" heartbeat.
+                //
+                // MAR-130: and whether this shim's own link to the daemon is up,
+                // so the statusline reads reachability here instead of opening
+                // a bare TCP connection to the daemon on every render, which the
+                // front logs as a refusal.
+                let linked = matches!(
+                    client_for_publish.connection_status_sync(),
+                    ConnectionStatus::Connected(_)
+                );
                 write_health(
                     me.0.as_ref(),
-                    if present || empty {
-                        "ok"
-                    } else {
-                        "unregistered"
-                    },
+                    &health_line(
+                        if present || empty {
+                            "ok"
+                        } else {
+                            "unregistered"
+                        },
+                        linked,
+                    ),
                 );
                 // Live-channel state for the statusline's `no live channel` warning —
                 // a DISTINCT signal from health/registration: a fully-registered
@@ -1456,6 +1468,13 @@ fn health_file_name(session_id: &str) -> String {
 /// Write this session's marshal health word for the statusline to read. The file's
 /// MTIME is the freshness signal — the publisher rewrites it every tick, so a stale
 /// mtime means the shim (and thus this session's MCP tools) died or hung. Best-effort.
+/// The heartbeat's text: the status word, then `link=up` or `link=down` for this
+/// shim's connection to the daemon (MAR-130). A statusline that finds no
+/// `link=` token (a shim from before MAR-130) probes the daemon itself.
+pub(crate) fn health_line(status: &str, linked: bool) -> String {
+    format!("{status} link={}", if linked { "up" } else { "down" })
+}
+
 pub(crate) fn write_health(session_id: &str, status: &str) {
     let Some(path) = config_file_candidates(&health_file_name(session_id))
         .into_iter()

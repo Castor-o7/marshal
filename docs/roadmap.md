@@ -834,3 +834,11 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   TMPDIR if it fits, else `XDG_RUNTIME_DIR`, else `/tmp`; where none fits, the fallback warning says the path's
   length and the limit and to set a shorter TMPDIR; a unit test covers each choice and the error, and
   `codex_run_cleanup` runs `codex-run` under a 100-byte TMPDIR and its bridge comes up (it fails on main).
+- [ ] **MAR-130: The statusline doesn't knock on the daemon's door every render.** From the journal after MAR-112
+  (lucid-stag, 12-18): `marshal-shim statusline` opened a bare TCP connection to the daemon on every Claude render as
+  a reachability probe and sent nothing, so the front logged each as a refusal ("it closed before sending a
+  request"; about 38 from a1 in 8 minutes). Done when: the shim's heartbeat says whether its own link to the daemon
+  is up (`link=up|down`), and a statusline with a fresh heartbeat that says so opens no connection, showing
+  UNREACHABLE when the link is down; without one (no session, a stale heartbeat, or a shim from before this) it still
+  probes; the front's refusal for a connection that sends nothing stays, since it's what shows a port scan; a test
+  renders against a listener that counts connections (none with a fresh heartbeat, one without), and it fails on main.
