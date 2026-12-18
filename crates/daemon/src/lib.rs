@@ -20,6 +20,7 @@ pub mod limits;
 pub mod liveness_filter;
 pub mod nickname_assign;
 pub mod pairing;
+pub mod sessions;
 pub mod succession;
 pub mod tls;
 

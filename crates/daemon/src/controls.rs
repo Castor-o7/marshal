@@ -368,7 +368,7 @@ pub fn apply(dir: &Path, ctx: &MykoServerContext) {
     // have put the row back; only ever by the id resolved at the first refresh.
     for id in &plan.held {
         if ids.contains(id) {
-            match ctx.del_by_id(Session::ENTITY_NAME_STATIC, id) {
+            match crate::sessions::delete(ctx, id) {
                 Ok(()) => {
                     log::warn!("[controls] forgot session {id} at the operator's request");
                     crate::auth::session_binding::release(id);
