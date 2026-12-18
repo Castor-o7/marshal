@@ -723,6 +723,19 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   its mutex. Done when: the table never holds more than the cap; a refusal from an address past it shares one
   line a minute per listener and kind, which says so, and its count is flushed like the others; `admit` never
   scans; with a unit test at a small cap.
+- [ ] **MAR-118: A status's age on the roster: `current_task_at`, stamped by the daemon.** From the Marshal-vs-Muster
+  review (jade-blenny's candidate 1; Muster's MUS-113; rally issue 1.5, "Roster status goes stale silently"), Josh
+  approved 12-17. Done when: `Session.current_task_at` is set by the daemon's clock when `set_status` sets a status
+  and cleared with it, by a hand-written `SetSessionCurrentTask` under the generated setter's name and fields (so
+  shims and plugins sending it unchanged get the stamp); a registration keeps the stamp while the status is the
+  same, stamps a new one, and ignores a client's own; `marshal://roster` and `marshal-shim roster` show it and
+  `current_task_age_s`; with unit tests of the rule and daemon tests against a `CellServer`.
+- [ ] **MAR-119: Each roster row says which shim registered it.** From the same review (12-17: every live session
+  was on upstream 0.60.2's shim while the daemon was the fork's 0.61, and nothing showed it). Done when: the shim
+  records its `CARGO_PKG_VERSION` and, when its build set `MARSHAL_BUILD_COMMIT`, its commit on the session it
+  registers (`shim_version`, `shim_commit`); both rosters show `shim: {version, commit}`, each `unknown` when not
+  declared (an old shim, a hook-only session), never taken for current; a re-registration by an old shim clears
+  them; with tests.
 - [ ] **MAR-123: A session registered by a hook alone ages out.** From the live roster (lucid-stag, 12-17):
   rugged-gull's four sessions from a1, registered by hooks with no shim and nothing after, were still listed
   ~30 min on, past MAR-109's grace, and had to be `forget`-ed by hand. A row with no WS client takes the pull
