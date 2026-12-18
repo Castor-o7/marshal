@@ -881,11 +881,25 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   delete releases what it names, as a client's `Session` DEL does. Every current user deletes its own
   row (the shim on exit, on id drift and after `marshal send`; launch's first task), v0.60.2
   included. Plain mode is unchanged; the threat model says what it leaves open.
-- [ ] **The TS plugins' reconnect re-SET clears fields the daemon writes.** On reconnect, opencode, pi
+- [ ] **MAR-142: The TS plugins' reconnect re-SET clears fields the daemon writes.** On reconnect, opencode, pi
   and prime-agent re-SET every Session row from a cached copy, which has no `last_heard_at`,
   `waiter_unreachable_since` or `current_task`. So each reconnect blanks them: MAR-134's mail
   catch-up window resets to the hour, and a waiter's unreachable mark goes. First of this list, since
   `last_heard_at` made it a real fault. Fix: re-register with `RegisterSession`, which keeps the
+  daemon's fields (`update_registered_session`), instead of a raw SET. Done when: each plugin registers,
+  on every turn and every reconnect, through `RegisterSession`, falling back to a raw SET only on
+  "Command handler not found" from an older daemon (as the shim does), and leaves through a command
+  (MAR-143's `LeaveSession`, a raw DEL only for an older daemon) so the leave can't overtake the
+  registration; `stop` waits up to a second for the leave's answer before closing; and a test per
+  plugin against the real daemon cuts the connection and shows `currentTaskAt`, which the daemon
+  stamps, survives the reconnect (it came back empty before). `current_task` itself was never lost
+  (the plugins keep it in their copy), and `waiter_unreachable_since` is declared by its own client,
+  so registration rightly takes the client's value.
+- [ ] **The web console and the TS plugins register with `RegisterSession` and leave with a locked
+  command.** Today they register by raw `Session` SET (the console re-SETs its whole row every 5 s)
+  and leave by raw DEL, outside the Session write lock (MAR-136). A daemon `LeaveSession` command that
+  deletes through `sessions::delete` gives them a locked way out; `RegisterSession` already goes
+  through the lock.
   daemon's fields (`update_registered_session`), instead of a raw SET.
 - [x] **MAR-143: A locked `LeaveSession` for every client; the shim and the web console leave and
   register through locked commands.** The second of MAR-141's follow-ups, daemon and Rust side (the
