@@ -696,6 +696,13 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `unknown` still 60 s; the grace follows the host, not the peer address, so a remote host through a loopback
   tunnel is still remote; the README says so, with the trade-off that a dead remote row lingers up to 20 minutes;
   with cleanup tests of each.
+- [ ] **MAR-117: Marshal's CI runs on Murph too.** From Josh's "stop the broken local CI runner please, then repair
+  it" (12-17): Marshal had no `.ci/local.toml` on main, so ci-local had nothing to run for it (Rally's RAL-144
+  branch for it, bf291124, never merged). Done when: `.ci/local.toml` lists every `ci.yml` job, with `check`,
+  `windows-cross-check`, `conformance` and `dependency-audit` run as the workflow runs them (nextest plus doctests,
+  pinned tools) and `windows-native-wake` `manual` with why; `hosted_runs` set (both run); the runner's drift check
+  passes; each job passes under the runner's own `run` away from the live service; and docs/ci-local.md says which
+  jobs run here and why.
 - [ ] **MAR-111: Docs: A remote client's address, and what to check when it can't connect.** From the a1
   outage (2026-12-17): a1 couldn't reach Murph after Murph came back from a reboot on another DHCP address
   (192.168.1.241 had been taken by another device, so Murph took .245); every shim, 0.60.2 to upstream 0.70.0,
@@ -760,6 +767,19 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   registers (`shim_version`, `shim_commit`); both rosters show `shim: {version, commit}`, each `unknown` when not
   declared (an old shim, a hook-only session), never taken for current; a re-registration by an old shim clears
   them; with tests.
+- [ ] **MAR-124: A retried send is never refused by the rate limit.** From chipper-chipmunk's delivery review
+  (candidate 9). `rate::take` ran before the idempotency lookup, so under configured allowances (MAR-88) a retry of
+  a send already stored could be refused, and the sender couldn't tell the first had landed. Done when: the lookup
+  runs first, so a retry is answered as the stored send and spends nothing; with a test at a 1/1 allowance that
+  fails on the old order.
+- [ ] **MAR-125: The shim's self-check sees a registration lost to a gone connection.** From the same review
+  (candidate 5, corrected: myko never tells a client its own connection's id, so the shim can't compare with it).
+  After a daemon restart every row replays with its old `client_id`, so a registration lost on reconnect looked
+  intact until the reap: 60 s locally, 20 min for a remote host (MAR-109). Done when: the shim watches the daemon's
+  live connections (`GetAllClients`, which the daemon doesn't persist) and counts its row registered only while its
+  binding is one of them, both in the 5 s self-check (which then registers again within ~10 s) and in the
+  hold-until-registered before a write; an unread list falls back to the old test; with an end-to-end test against
+  the real daemon and shim that fails on the old check.
 - [ ] **MAR-123: A session registered by a hook alone ages out.** From the live roster (lucid-stag, 12-17):
   rugged-gull's four sessions from a1, registered by hooks with no shim and nothing after, were still listed
   ~30 min on, past MAR-109's grace, and had to be `forget`-ed by hand. A row with no WS client takes the pull

@@ -517,6 +517,12 @@ async fn serve() -> Result<()> {
     let nicknames_cell = client.watch_query::<marshal_entities::GetAllSessionNicknames>(
         marshal_entities::GetAllSessionNicknames {},
     );
+    // The daemon's live connections (it doesn't persist them), for the
+    // registration self-check: a row bound to a connection that's gone is a
+    // lost registration (MAR-125).
+    let clients_cell = client.watch_query::<myko::entities::client::GetAllClients>(
+        myko::entities::client::GetAllClients {},
+    );
     let wake_watchers_cell = client.watch_query::<marshal_entities::GetAllWakeWatchers>(
         marshal_entities::GetAllWakeWatchers {},
     );
@@ -640,6 +646,7 @@ async fn serve() -> Result<()> {
         members_cell,
         nicknames_cell,
         wake_watchers_cell,
+        clients_cell,
     });
 
     // Clone: the liveness publisher below also needs the host (for the roster
@@ -919,7 +926,8 @@ async fn serve() -> Result<()> {
                 };
                 let sessions = host_for_publish.sessions_cell.get();
                 let empty = sessions.is_empty();
-                let present = registered_on_roster(&sessions, &me);
+                let present =
+                    registered_on_roster(&sessions, &host_for_publish.clients_cell.get(), &me);
                 // Health word for the statusline. "ok" when we're on the roster (or it
                 // hasn't synced yet — the statusline's own daemon probe covers a real
                 // outage); "unregistered" when the roster is populated but we're absent
@@ -1214,14 +1222,28 @@ fn roster_miss_step(misses: u32, roster_empty: bool, present: bool) -> (u32, boo
     }
 }
 
-/// Whether the roster has our row and it's bound to a connection. A row with no
-/// `client_id` doesn't count: the daemon finds a caller by that binding, so every
-/// write would fail "no session on the roster" while the row looks fine. A hook
-/// that read the roster just before our SET landed can leave such a row.
-pub(crate) fn registered_on_roster(sessions: &[Arc<Session>], me: &SessionId) -> bool {
-    sessions
-        .iter()
-        .any(|s| &s.id == me && s.client_id.is_some())
+/// Whether the roster has our row and it's bound to a live connection. A row with
+/// no `client_id` doesn't count: the daemon finds a caller by that binding, so
+/// every write would fail "no session on the roster" while the row looks fine. A
+/// hook that read the roster just before our SET landed can leave such a row.
+///
+/// Nor does a row bound to a connection that's gone (MAR-125): after a daemon
+/// restart every row replays with its old `client_id`, so a registration lost on
+/// reconnect looked intact until the reap (20 min for a remote host). myko never
+/// tells a client its own connection's id, so the test is that the binding is
+/// among the daemon's live connections (`live_clients`, which it doesn't
+/// persist). An empty list is one not read yet, and then a binding is enough.
+pub(crate) fn registered_on_roster(
+    sessions: &[Arc<Session>],
+    live_clients: &[Arc<myko::entities::client::Client>],
+    me: &SessionId,
+) -> bool {
+    sessions.iter().any(|s| {
+        &s.id == me
+            && s.client_id.as_ref().is_some_and(|bound| {
+                live_clients.is_empty() || live_clients.iter().any(|c| c.id == *bound)
+            })
+    })
 }
 
 pub(crate) fn emit_session_set(
@@ -1980,11 +2002,31 @@ mod tests {
                 identity: None,
             })
         };
-        assert!(registered_on_roster(&[row("me", Some("c"))], &me));
+        assert!(registered_on_roster(&[row("me", Some("c"))], &[], &me));
         // The row a hook leaves behind: on the roster, but writes can't find it.
-        assert!(!registered_on_roster(&[row("me", None)], &me));
+        assert!(!registered_on_roster(&[row("me", None)], &[], &me));
         // Someone else's bound row doesn't stand in for ours.
-        assert!(!registered_on_roster(&[row("other", Some("c"))], &me));
+        assert!(!registered_on_roster(&[row("other", Some("c"))], &[], &me));
+        // MAR-125: once the live connections are read, the binding must be one of them.
+        let live = |id: &str| {
+            Arc::new(myko::entities::client::Client {
+                id: myko::entities::client::ClientId(Arc::from(id)),
+                server_id: myko::entities::server::ServerId(Arc::from("server")),
+                address: None,
+                windback: None,
+            })
+        };
+        assert!(registered_on_roster(
+            &[row("me", Some("c"))],
+            &[live("c"), live("d")],
+            &me
+        ));
+        // Bound to a connection that's gone, as a row replayed after a restart is.
+        assert!(!registered_on_roster(
+            &[row("me", Some("gone"))],
+            &[live("c")],
+            &me
+        ));
     }
 
     #[test]

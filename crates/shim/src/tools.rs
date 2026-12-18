@@ -51,6 +51,8 @@ pub struct ToolHost {
     pub nicknames_cell: Cell<Vec<Arc<marshal_entities::SessionNickname>>, CellImmutable>,
     /// Which sessions the daemon sees holding a wait, for the roster's `wake`.
     pub wake_watchers_cell: Cell<Vec<Arc<marshal_entities::WakeWatcher>>, CellImmutable>,
+    /// The daemon's live connections, for the registration check (MAR-125).
+    pub clients_cell: Cell<Vec<Arc<myko::entities::client::Client>>, CellImmutable>,
 }
 
 /// The daemon-assigned handle for `session_id`, read from the SessionNickname
@@ -1106,7 +1108,7 @@ const REGISTER_RESEND_AFTER: Duration = Duration::from_secs(1);
 async fn wait_until_registered(host: &ToolHost) {
     let registered = || {
         let me = host.session.lock().unwrap().id.clone();
-        crate::registered_on_roster(&host.sessions_cell.get(), &me)
+        crate::registered_on_roster(&host.sessions_cell.get(), &host.clients_cell.get(), &me)
     };
     let resend = || {
         log::warn!(
@@ -1216,6 +1218,7 @@ mod tests {
             members_cell: Cell::new(vec![]).lock(),
             nicknames_cell: Cell::new(vec![]).lock(),
             wake_watchers_cell: Cell::new(vec![]).lock(),
+            clients_cell: Cell::new(vec![]).lock(),
         };
         for (query, expected) in [
             ("asSession=canonical", Some("agent/\"x\nopaque")),
@@ -1248,6 +1251,7 @@ mod tests {
             members_cell: Cell::new(vec![]).lock(),
             nicknames_cell: Cell::new(vec![]).lock(),
             wake_watchers_cell: Cell::new(vec![]).lock(),
+            clients_cell: Cell::new(vec![]).lock(),
         };
 
         let parsed = ParsedUri::parse("marshal://whoami").unwrap();
@@ -1336,6 +1340,7 @@ mod tests {
             members_cell: Cell::new(vec![]).lock(),
             nicknames_cell: Cell::new(vec![]).lock(),
             wake_watchers_cell: Cell::new(vec![]).lock(),
+            clients_cell: Cell::new(vec![]).lock(),
         }
     }
 
