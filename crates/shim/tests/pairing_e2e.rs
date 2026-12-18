@@ -830,10 +830,15 @@ fn a_machine_that_reaches_only_the_websocket_port_registers_waits_and_is_woken()
         text(&out)
     );
 
+    // The startup line names `/hook/*`; no line about a request may.
     let log = rig.log();
+    let per_request: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("/hook/") && (l.contains("[front]") || l.contains("[hook]")))
+        .collect();
     assert!(
-        !log.contains("/hook/"),
-        "a hook request wrote a journal line:\n{log}"
+        per_request.is_empty(),
+        "a hook request wrote a journal line: {per_request:?}"
     );
 }
 
