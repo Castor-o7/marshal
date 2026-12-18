@@ -837,3 +837,4 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   UNREACHABLE when the link is down; without one (no session, a stale heartbeat, or a shim from before this) it still
   probes; the front's refusal for a connection that sends nothing stays, since it's what shows a port scan; a test
   renders against a listener that counts connections (none with a fresh heartbeat, one without), and it fails on main.
+- [ ] **SCRATCH-b: union test entry b.** Delete me.
