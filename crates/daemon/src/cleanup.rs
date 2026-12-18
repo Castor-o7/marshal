@@ -25,7 +25,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -171,6 +171,24 @@ const HELD_WAIT_HORIZON_MS: i64 = crate::hooks::WAKE_WATCHER_TTL_MS;
 /// unbounded store growth. Sized generously above any plausible think-time
 /// gap of a live session.
 pub const PULL_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a session whose shim dropped is kept past its grace after its
+/// last hook (MAR-139, the rest of muster's MUS-54): while the agent hooks
+/// (every tool call fires PostToolUse), it's working, whatever its shim's
+/// connection did. Muster's `KEPT_STALE_AFTER`.
+pub const KEPT_STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// The dropped sessions the sweeper has said it's keeping, so it says so once
+/// per drop, not every tick.
+static KEPT_LOGGED: LazyLock<Mutex<HashSet<Arc<str>>>> = LazyLock::new(Default::default);
+
+/// How long ago `session` last hooked, if it has since its client dropped at
+/// `dropped_at_ms` and within [`KEPT_STALE_AFTER`] of `now_ms` (MAR-139).
+fn hooking_since_the_drop(session: &Session, dropped_at_ms: i64, now_ms: i64) -> Option<i64> {
+    let last = session.last_activity_at.max(session.last_tool_at)?;
+    let ago = now_ms.saturating_sub(last);
+    (last > dropped_at_ms && ago < KEPT_STALE_AFTER.as_millis() as i64).then_some(ago)
+}
 
 /// Messages older than this are pruned by `sweep_messages`, regardless of
 /// recipient. A direct message outlives a DEL'd recipient (it comes back
@@ -534,6 +552,18 @@ fn sweep_rooms(ctx: &MykoServerContext) {
     }
 }
 
+/// The sessions a successor has taken over (MAR-9): a Succession is keyed by
+/// its predecessor's id. One of these is never kept past its grace (MAR-139),
+/// so a dead row can't be both kept and succeeded.
+fn succeeded(ctx: &MykoServerContext) -> HashSet<Arc<str>> {
+    crate::succession::internal_ctx(ctx)
+        .exec_query(marshal_entities::GetAllSuccessions {})
+        .unwrap_or_default()
+        .iter()
+        .map(|s| s.id.0.clone())
+        .collect()
+}
+
 fn sweep_once(
     ctx: &MykoServerContext,
     disconnected_since: &mut HashMap<Arc<str>, Instant>,
@@ -633,11 +663,36 @@ fn sweep_once(
             }
             // WS shim session whose client has gone: reconnect grace, longer
             // for a session from another host (MAR-109).
+            //
+            // MAR-139: past the grace, one that has hooked since the drop is
+            // working (its agent's tools fire PostToolUse), so it's kept until
+            // it has been silent for `KEPT_STALE_AFTER`, unless a successor
+            // has taken it over.
             Some(_) => {
                 still_disconnected.insert(id.clone());
                 let first_seen = *disconnected_since.entry(id.clone()).or_insert(now);
-                if now.duration_since(first_seen) >= grace.for_session(&session) {
-                    to_delete.push(id);
+                let gone_for = now.duration_since(first_seen);
+                if gone_for >= grace.for_session(&session) {
+                    let dropped_at_ms = now_ms - gone_for.as_millis() as i64;
+                    let hooked = hooking_since_the_drop(&session, dropped_at_ms, now_ms)
+                        .filter(|_| !succeeded(ctx).contains(&id));
+                    match hooked {
+                        Some(ago_ms) => {
+                            let first = KEPT_LOGGED
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(id.clone());
+                            if first {
+                                log::info!(
+                                    "[cleanup] keeping session {id}: its shim dropped {}s ago, \
+                                     but it hooked {}s ago",
+                                    gone_for.as_secs(),
+                                    ago_ms / 1000
+                                );
+                            }
+                        }
+                        None => to_delete.push(id),
+                    }
                 }
             }
         }
@@ -646,6 +701,10 @@ fn sweep_once(
     // Drop tracking for sessions that no longer exist in the store (e.g.
     // someone DEL'd them out from under us).
     disconnected_since.retain(|id, _| still_disconnected.contains(id));
+    KEPT_LOGGED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|id| still_disconnected.contains(id) && !to_delete.contains(id));
 
     for id in to_delete {
         log::info!("[cleanup] DELing abandoned session {}", id);
@@ -1051,6 +1110,121 @@ mod tests {
         let mut disconnected_since = HashMap::from([(Arc::<str>::from(id), dropped)]);
         sweep_once(ctx, &mut disconnected_since, &grace());
         session_ids(ctx).contains(id)
+    }
+
+    /// `id`, a WS session whose client dropped `dropped_ago` before now, and
+    /// which last hooked at `hooked_at` (unix ms).
+    fn dropped_and_hooked(ctx: &MykoServerContext, id: &str, hooked_at: Option<i64>) {
+        set_ws_session(ctx, id, "gone-client");
+        let mut row = session_row(ctx, id);
+        row.last_activity_at = hooked_at;
+        let event = MEvent::from_item(&row, MEventType::SET, &Uuid::new_v4().to_string());
+        ctx.apply_event_batch(vec![event])
+            .expect("apply Session SET");
+    }
+
+    fn session_row(ctx: &MykoServerContext, id: &str) -> Session {
+        ctx.registry
+            .get(Session::ENTITY_NAME_STATIC)
+            .expect("Session store")
+            .entries()
+            .materialize()
+            .get()
+            .into_iter()
+            .filter_map(|(_, item)| downcast_item::<Session>(&item))
+            .find(|s| s.id.0.as_ref() == id)
+            .expect("the row")
+    }
+
+    /// Sweep with `id`'s client dropped `gone` ago.
+    fn sweep_dropped(ctx: &MykoServerContext, id: &str, gone: Duration) -> bool {
+        let dropped = Instant::now().checked_sub(gone).expect("clock past it");
+        let mut disconnected_since = HashMap::from([(Arc::<str>::from(id), dropped)]);
+        sweep_once(ctx, &mut disconnected_since, &grace());
+        session_ids(ctx).contains(id)
+    }
+
+    #[test]
+    fn a_dropped_session_that_hooked_since_is_kept_past_its_grace() {
+        // MAR-139: the agent is mid-turn (PostToolUse) though its shim dropped.
+        let ctx = setup();
+        set_client(&ctx, "other-client");
+        let now = Utc::now().timestamp_millis();
+        dropped_and_hooked(&ctx, "working", Some(now - 5_000));
+        assert!(sweep_dropped(&ctx, "working", STALE_AFTER * 2));
+    }
+
+    #[test]
+    fn a_kept_session_silent_for_ten_minutes_is_reaped() {
+        let ctx = setup();
+        set_client(&ctx, "other-client");
+        let now = Utc::now().timestamp_millis();
+        let silent = KEPT_STALE_AFTER.as_millis() as i64 + 1_000;
+        // Hooked after the drop (15 min ago), then silent for over 10 min.
+        dropped_and_hooked(&ctx, "went-quiet", Some(now - silent));
+        assert!(!sweep_dropped(
+            &ctx,
+            "went-quiet",
+            Duration::from_secs(15 * 60)
+        ));
+    }
+
+    #[test]
+    fn a_dropped_session_with_no_hook_since_the_drop_is_reaped_at_its_grace() {
+        let ctx = setup();
+        set_client(&ctx, "other-client");
+        let now = Utc::now().timestamp_millis();
+        // Last hooked before its client dropped two minutes ago.
+        dropped_and_hooked(&ctx, "idle", Some(now - 3 * 60_000));
+        assert!(!sweep_dropped(&ctx, "idle", Duration::from_secs(2 * 60)));
+    }
+
+    #[test]
+    fn a_succeeded_session_is_never_kept() {
+        // A successor took it over (MAR-9): one dead row can't be both kept
+        // and succeeded.
+        let ctx = setup();
+        set_client(&ctx, "other-client");
+        let now = Utc::now().timestamp_millis();
+        dropped_and_hooked(&ctx, "taken-over", Some(now - 5_000));
+        let succession = marshal_entities::Succession {
+            id: marshal_entities::SuccessionId(Arc::from("taken-over")),
+            to_session_id: "successor".into(),
+            nickname: "nick".into(),
+            key: "cwd:claude|/repo|op|Murph".into(),
+            reason: "test".into(),
+            at: now,
+            alias: None,
+            alias_until: None,
+            told: false,
+            handed_over: Vec::new(),
+        };
+        let event = MEvent::from_item(&succession, MEventType::SET, &Uuid::new_v4().to_string());
+        ctx.apply_event_batch(vec![event])
+            .expect("apply Succession SET");
+        assert!(!sweep_dropped(&ctx, "taken-over", STALE_AFTER * 2));
+    }
+
+    #[test]
+    fn keeping_a_session_is_logged_once_per_drop() {
+        let ctx = setup();
+        set_client(&ctx, "other-client");
+        let now = Utc::now().timestamp_millis();
+        dropped_and_hooked(&ctx, "logged-once", Some(now - 5_000));
+        let dropped = Instant::now().checked_sub(STALE_AFTER * 2).unwrap();
+        let mut disconnected_since = HashMap::from([(Arc::<str>::from("logged-once"), dropped)]);
+        sweep_once(&ctx, &mut disconnected_since, &grace());
+        sweep_once(&ctx, &mut disconnected_since, &grace());
+        sweep_once(&ctx, &mut disconnected_since, &grace());
+        assert!(session_ids(&ctx).contains("logged-once"));
+        assert!(
+            KEPT_LOGGED.lock().unwrap().contains("logged-once"),
+            "the keep is remembered as logged"
+        );
+        // Back on a live client: the next drop is a new one, said again.
+        set_ws_session(&ctx, "logged-once", "other-client");
+        sweep_once(&ctx, &mut disconnected_since, &grace());
+        assert!(!KEPT_LOGGED.lock().unwrap().contains("logged-once"));
     }
 
     #[test]
