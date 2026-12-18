@@ -153,14 +153,14 @@ launcher.
   accepts a connection, and whether Claude Code has the MCP server and every hook in
   `plugins/marshal-shim/hooks/hooks.json` once each; it changes nothing, and exits non-zero on any
   failure.
-- [ ] **MAR-78: Goal 3: A terminal's tell is named as a terminal on its machine.** Found in MAR-70:
+- [x] **MAR-78: Goal 3: A terminal's tell is named as a terminal on its machine.** Found in MAR-70:
   a recipient saw each `tell` as "from gusty-dorado", a throwaway nickname that's new on every run,
   and took it for a peer. Done when: the daemon records the sender's kind and machine on each message
   from the sender's own roster row at send time (`Message::from_kind`, `from_machine`); the inbox, the
   live push and the MCP messages view name a terminal's message "a terminal on <machine>"; it's never
   derived from the body, and tests show a peer writing the terminal prefix is still named by its
   nickname, and a sender's later re-registration doesn't relabel what it sent. Until the gate
-  (MAR-24), kind and host are declared by the sender's client, like every roster field.
+  (MAR-24), kind and host are declared by the sender's client, like every roster field. (#99)
 
 ## Supporting: Claude delivery
 
@@ -278,14 +278,14 @@ launcher.
   session end and re-offered after 6 h, as for Claude; a plain `codex` with no bridge keeps today's
   behaviour unless such evidence exists for it too; and a live check kills Codex between its hook and
   the model, and the mail arrives once.
-- [ ] **MAR-79: Supporting: Design two-phase delivery, so mail taken mid-turn isn't lost.** Found in
+- [x] **MAR-79: Supporting: Design two-phase delivery, so mail taken mid-turn isn't lost.** Found in
   MAR-70 and MAR-73: a Claude session's background `claude-hook wait` takes a message as soon as it's
   sent, and the daemon records it read then, but Claude Code holds it until the turn ends. If the
   session crashes or exits first, the message is marked read and never seen. Muster has the same
   design. Done when: [two-phase-delivery.md](two-phase-delivery.md) proposes offering mail first and confirming it only at the
   session's next hook (or another way to know the model saw it), covering Claude and Codex, MAR-3's
   "never offered twice", restarts and succession (MAR-42), with what changes in the daemon and the
-  shim, for the watchman to take to Josh. Design only: no code.
+  shim, for the watchman to take to Josh. Design only: no code. (#100)
 - [ ] **MAR-108: Supporting: A broadcast wakes a parked session, as a DM does.** Rally 0xF triage 6,
   part 1. A broadcast was ambient: it never woke anyone or showed at a hook, so a session parked
   waiting missed it until someone read the room. Done when: a broadcast of the last hour
