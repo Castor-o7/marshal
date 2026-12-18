@@ -187,6 +187,9 @@ pub enum Kind {
     Cap,
     /// The TLS handshake failed.
     Handshake,
+    /// Not a refusal: a hook registered a new session (MAR-127). Its lines
+    /// have their own limiter and wording.
+    NewSession,
 }
 
 impl Kind {
@@ -248,6 +251,60 @@ pub fn flush_refusals() {
     }
 }
 
+/// Log a hook request from `peer` that registered a new session (MAR-127):
+/// `what` names it and what it declared. [`REGISTRATION_BURST`] lines per
+/// peer address a minute, then the rest are counted, so fresh session ids from
+/// one address can't flood the journal; the next line, or
+/// [`flush_registrations`], says how many were left out. `peer` is `None` only
+/// outside the hook listener (tests).
+pub fn hook_registered(peer: Option<SocketAddr>, what: &str) {
+    let ip = peer.map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |p| p.ip());
+    let Some(admit) = registration_limiter().admit((ip, "hook", Kind::NewSession), Instant::now())
+    else {
+        return;
+    };
+    let from = peer.map_or_else(|| "an unknown peer".to_string(), |p| p.to_string());
+    let more = match (admit.shared, admit.left_out) {
+        (false, 0) => String::new(),
+        (false, n) => format!(" ({n} more new sessions from {ip} left out of the log before this)"),
+        (true, n) => format!(
+            " (over {REFUSAL_PEERS} addresses registering this minute: one line a minute for the \
+             rest; {n} more left out before this)"
+        ),
+    };
+    info(format!("[hook] new session from {from}: {what}{more}"));
+}
+
+/// Log the registrations [`hook_registered`] left out whose minute ended with
+/// no line to carry their count. Called on each cleanup sweep.
+pub fn flush_registrations() {
+    for (key, n) in registration_limiter().expired(Instant::now()) {
+        info(match key {
+            Bucket::Peer((ip, _, _)) => {
+                format!("[hook] {n} more new sessions from {ip}, left out of the log")
+            }
+            Bucket::Shared(..) => format!(
+                "[hook] {n} more new sessions from other addresses, left out of the log: over \
+                 {REFUSAL_PEERS} registering addresses"
+            ),
+        });
+    }
+}
+
+/// How many new-session lines one peer address gets a minute before the rest
+/// collapse to a count (MAR-127). The line exists to say which sessions were
+/// added, and every session on the daemon's own machine, and every hook that
+/// comes through the front, shares one peer address: Murph comes back from a
+/// reboot with 6 to 8 sessions registering inside a minute, and twice that is
+/// still the ordinary case. A peer past 20 new session ids a minute is
+/// scripted, and 20 lines a minute from it is a bounded cost.
+const REGISTRATION_BURST: u64 = 20;
+
+fn registration_limiter() -> &'static Limiter {
+    static LIMITER: OnceLock<Limiter> = OnceLock::new();
+    LIMITER.get_or_init(|| Limiter::with_burst(REFUSAL_PEERS, REGISTRATION_BURST))
+}
+
 fn refusal_limiter() -> &'static Limiter {
     static LIMITER: OnceLock<Limiter> = OnceLock::new();
     LIMITER.get_or_init(|| Limiter::new(REFUSAL_PEERS))
@@ -271,35 +328,67 @@ struct Admit {
     shared: bool,
 }
 
-/// One line per key per [`REFUSAL_WINDOW`], for at most `cap` keys.
+/// `burst` lines per key per [`REFUSAL_WINDOW`], for at most `cap` keys.
+/// Addresses past the cap share one line a window.
 struct Limiter {
     cap: usize,
+    burst: u64,
     state: Mutex<LimiterState>,
+}
+
+/// One key's window: when it began, lines logged in it, and lines left out.
+#[derive(Clone, Copy)]
+struct Entry {
+    since: Instant,
+    logged: u64,
+    left_out: u64,
+}
+
+impl Entry {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            logged: 1,
+            left_out: 0,
+        }
+    }
 }
 
 #[derive(Default)]
 struct LimiterState {
-    peers: HashMap<Key, (Instant, u64)>,
+    peers: HashMap<Key, Entry>,
     /// At most one entry per listener and kind, so a handful.
-    shared: HashMap<(&'static str, Kind), (Instant, u64)>,
+    shared: HashMap<(&'static str, Kind), Entry>,
 }
 
 /// The window rule on one entry: `Some(n)` logs and says `n` were left out.
-fn window(entry: &mut (Instant, u64), now: Instant) -> Option<u64> {
-    let (since, left_out) = entry;
-    if now.duration_since(*since) < REFUSAL_WINDOW {
-        *left_out += 1;
+/// The first `burst` in a window are logged; the rest are counted, and the
+/// count rides on the first line of the next window.
+fn window(entry: &mut Entry, now: Instant, burst: u64) -> Option<u64> {
+    if now.duration_since(entry.since) < REFUSAL_WINDOW {
+        if entry.logged < burst {
+            entry.logged += 1;
+            return Some(0);
+        }
+        entry.left_out += 1;
         None
     } else {
-        *since = now;
-        Some(std::mem::take(left_out))
+        entry.since = now;
+        entry.logged = 1;
+        Some(std::mem::take(&mut entry.left_out))
     }
 }
 
 impl Limiter {
+    /// One line per key a window: refusals (MAR-113).
     fn new(cap: usize) -> Self {
+        Self::with_burst(cap, 1)
+    }
+
+    fn with_burst(cap: usize, burst: u64) -> Self {
         Self {
             cap,
+            burst: burst.max(1),
             state: Mutex::default(),
         }
     }
@@ -309,13 +398,13 @@ impl Limiter {
     fn admit(&self, key: Key, now: Instant) -> Option<Admit> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = state.peers.get_mut(&key) {
-            return window(entry, now).map(|left_out| Admit {
+            return window(entry, now, self.burst).map(|left_out| Admit {
                 left_out,
                 shared: false,
             });
         }
         if state.peers.len() < self.cap {
-            state.peers.insert(key, (now, 0));
+            state.peers.insert(key, Entry::new(now));
             return Some(Admit {
                 left_out: 0,
                 shared: false,
@@ -323,12 +412,13 @@ impl Limiter {
         }
         let (_, listener, kind) = key;
         match state.shared.get_mut(&(listener, kind)) {
-            Some(entry) => window(entry, now).map(|left_out| Admit {
+            // Addresses past the cap share one line a window, whatever the burst.
+            Some(entry) => window(entry, now, 1).map(|left_out| Admit {
                 left_out,
                 shared: true,
             }),
             None => {
-                state.shared.insert((listener, kind), (now, 0));
+                state.shared.insert((listener, kind), Entry::new(now));
                 Some(Admit {
                     left_out: 0,
                     shared: true,
@@ -342,12 +432,12 @@ impl Limiter {
     fn expired(&self, now: Instant) -> Vec<(Bucket, u64)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
-        let mut take = |bucket: Bucket, (since, n): &(Instant, u64)| {
-            if now.duration_since(*since) < REFUSAL_WINDOW {
+        let mut take = |bucket: Bucket, entry: &Entry| {
+            if now.duration_since(entry.since) < REFUSAL_WINDOW {
                 return true;
             }
-            if *n > 0 {
-                out.push((bucket, *n));
+            if entry.left_out > 0 {
+                out.push((bucket, entry.left_out));
             }
             false
         };
@@ -388,6 +478,7 @@ fn match_sessions<'a>(
 pub fn sweep(ctx: &MykoServerContext) {
     name_sessions(ctx);
     flush_refusals();
+    flush_registrations();
 }
 
 /// Name the session on each open connection that has registered one since the
@@ -480,6 +571,52 @@ pub(crate) mod tests {
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_reboots_worth_of_sessions_from_one_peer_each_get_their_line() {
+        // MAR-127: every local session shares the loopback peer, so after a
+        // reboot they all register within the minute. Each must be named.
+        let peer: SocketAddr = "192.0.2.79:40000".parse().unwrap();
+        for n in 0..6 {
+            hook_registered(Some(peer), &format!("reboot-{n}: operator \"x\""));
+        }
+        let lines = lines_with("192.0.2.79");
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        for n in 0..6 {
+            assert!(
+                lines.iter().any(|l| l.contains(&format!("reboot-{n}:"))),
+                "reboot-{n} has no line: {lines:?}"
+            );
+        }
+        assert!(!lines.iter().any(|l| l.contains("left out")), "{lines:?}");
+    }
+
+    #[test]
+    fn fresh_session_ids_from_one_peer_cannot_flood_the_journal() {
+        // MAR-127: past the burst, the rest of the minute is a count.
+        let peer: SocketAddr = "192.0.2.78:40000".parse().unwrap();
+        let burst = REGISTRATION_BURST as usize;
+        for n in 0..burst + 30 {
+            hook_registered(Some(peer), &format!("flood-{n}: operator \"x\""));
+        }
+        assert_eq!(lines_with("192.0.2.78").len(), burst);
+        assert!(lines_with(&format!("flood-{burst}:")).is_empty());
+        // The count rides on the next line, a window later.
+        let limiter = Limiter::with_burst(REFUSAL_PEERS, REGISTRATION_BURST);
+        let key = (peer.ip(), "hook", Kind::NewSession);
+        let t0 = Instant::now();
+        for _ in 0..burst + 30 {
+            limiter.admit(key, t0);
+        }
+        let next = limiter.admit(key, t0 + REFUSAL_WINDOW);
+        assert_eq!(
+            next,
+            Some(Admit {
+                left_out: 30,
+                shared: false
+            })
+        );
     }
 
     #[test]

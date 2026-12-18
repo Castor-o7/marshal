@@ -735,6 +735,11 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   answer is TLS and pairing (`--tls`), so it waits until that is scheduled (B5/B6). Done when: decided
   with the operator, either Murph runs `--tls` with its machines paired, or plain mode's hook listener
   refuses registrations from outside an allow list, with a test of each refusal.
+- [x] **MAR-127: The hook listener logs each new session it registers.** The first step toward MAR-116:
+  log, don't refuse. A hook request that creates a session row leaves one line with its peer address
+  and what it declared (operator, host, harness, cwd, route, and the pairing name under `--tls`), 20 lines
+  per peer a minute and then a count, on MAR-113's limiter. Refusing hooks with no WebSocket session from their peer
+  would refuse real first registrations, since SessionStart registers before the MCP shim binds.
 - [ ] **MAR-106: Later: The roster's liveness fields say what they measure.** From the 0xF triage (item 18;
   chipper-chipmunk finding 7): `last_activity_at`'s doc claimed periodic heartbeats, which don't exist, and a
   consumer measuring effort from `last_tool` or `pid` reads the shim. Done when: the docs on `Session.pid`,
@@ -767,6 +772,16 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   registers (`shim_version`, `shim_commit`); both rosters show `shim: {version, commit}`, each `unknown` when not
   declared (an old shim, a hook-only session), never taken for current; a re-registration by an old shim clears
   them; with tests.
+- [ ] **MAR-122: A remote machine's hooks go through the WebSocket port.** From the Marshal-vs-Muster
+  review (0xF findings, 12-17; Josh approved): Muster's gate served the hooks on its one public port, and
+  Marshal needs 6156 open too, which a1 can't always reach. Done when: the front on 6155 (plain and TLS)
+  forwards `/hook/*` and `/pair` to the hook listener unchanged, past the same `Origin` rule, writing no
+  line per hook request (MAR-112); the shim posts hooks to the daemon address's own port, and for the
+  default port only, when nothing there serves hooks (no connection, or a 404 from an older front), to
+  6156, never sending a request twice; a pair code names the daemon's port for hooks unless `--hooks`
+  says otherwise; 6156 keeps working for older shims and loopback; with a test against the built daemon
+  where a client given only the WebSocket address registers, waits and is woken. Also closes MAR-115: an
+  address on another port has its hooks posted there or nowhere, never to a live `:6156`.
 - [ ] **MAR-124: A retried send is never refused by the rate limit.** From chipper-chipmunk's delivery review
   (candidate 9). `rate::take` ran before the idempotency lookup, so under configured allowances (MAR-88) a retry of
   a send already stored could be refused, and the sender couldn't tell the first had landed. Done when: the lookup
@@ -780,6 +795,17 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   binding is one of them, both in the 5 s self-check (which then registers again within ~10 s) and in the
   hold-until-registered before a write; an unread list falls back to the old test; with an end-to-end test against
   the real daemon and shim that fails on the old check.
+- [ ] **MAR-123: A session registered by a hook alone ages out.** From the live roster (lucid-stag, 12-17):
+  rugged-gull's four sessions from a1, registered by hooks with no shim and nothing after, were still listed
+  ~30 min on, past MAR-109's grace, and had to be `forget`-ed by hand. A row with no WS client takes the pull
+  branch, which reaped only after a day of hook silence (`PULL_STALE_AFTER`). Done when: a hook-only row with
+  no hook since registering (no prompt, no tool), and no held wait or bridge wake path, goes at the remote
+  grace (20 min, `MARSHAL_REMOTE_GRACE_SECS`), local or remote. Why not 60 s locally: such a row has no
+  disconnect to time, and a shim that hasn't attached yet, or a Codex TUI not yet given its first prompt, looks
+  the same; a live one reaped is repaired by its next hook, and keeps its direct mail, and its handle unless a successor took it (MUS-3). A hook-only row
+  holding a wait or a bridge's wake path is never reaped (MAR-6), and the day-long backstop stays for rows used
+  after registering. A test registers by hooks alone and watches the row go while the waiting, bridged and used
+  ones stay.
 - [ ] **MAR-130: The statusline doesn't knock on the daemon's door every render.** From the journal after MAR-112
   (lucid-stag, 12-18): `marshal-shim statusline` opened a bare TCP connection to the daemon on every Claude render as
   a reachability probe and sent nothing, so the front logged each as a refusal ("it closed before sending a

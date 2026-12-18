@@ -48,8 +48,8 @@ A store that can't be read refuses to start too.
 | Surface | Port | Gate |
 |---|---|---|
 | myko's WebSocket and MCP routes | `MARSHAL_BIND` (6155) | TLS in front (MAR-23); myko#129's provider admits only a bearer the pairing store knows (MAR-24); `SessionBinding` decides what a connection may do as whom (MAR-80) |
-| The hook listener, `/hook/*` | `MARSHAL_HOOK_BIND` (6156) | TLS in front (MAR-23); every request carries a bearer the store knows, else 401; a hook for a session another principal registered gets 403 (MAR-81) |
-| `/pair` on the hook listener | 6156 | TLS; a one-time, expiring invite secret, redeemed once (MAR-24) |
+| The hook listener, `/hook/*` | `MARSHAL_HOOK_BIND` (6156), and 6155 through the front (MAR-122) | TLS in front (MAR-23); every request carries a bearer the store knows, else 401; a hook for a session another principal registered gets 403 (MAR-81) |
+| `/pair` on the hook listener | 6156, and 6155 through the front | TLS; a one-time, expiring invite secret, redeemed once (MAR-24) |
 | myko's own listener | `MARSHAL_MYKO_BIND` (127.0.0.1:6157) | Loopback only, refused if not; reachable only through the TLS front or from the host |
 
 ## How each attacker is handled
@@ -94,8 +94,21 @@ front, which sees the real peer address (myko sees only the front's loopback add
   line per peer address and kind a minute, with a count of the rest. Past 4096 refusing addresses
   in a minute, the others share one line a minute per kind, which says so (MAR-113).
 
+A hook request that registers a session the daemon didn't have leaves one line (MAR-127):
+
+- `[hook] new session from PEER: SID: operator "O", host "H", harness "C", cwd "D" via /hook/ROUTE`,
+  plus `paired as "NAME"` under `--tls`. Later hooks for the same session leave none. Each
+  peer address gets 20 such lines a minute, then a count of the rest on its next line, so a reboot's
+  worth of sessions all sharing `127.0.0.1` is each named, and a flood of fresh session ids from one
+  address can't flood the journal. Past 4096 addresses in a minute, the rest share one line.
+
+In plain mode nothing on the hook port is checked (MAR-116): the operator, host and cwd in that
+line are what the request declared, not facts, and the peer address is the only part the daemon
+saw for itself. Under `--tls` the hook listener sits behind the TLS front on loopback, so PEER is
+`127.0.0.1` and the pairing name is what identifies the machine.
+
 So `journalctl --user -u marshal-daemon | grep 'from 192.0.2.7:'` says whether an address
-connected, when, for how long and as which session.
+connected, when, for how long and as which session, and which sessions its hooks added.
 
 ## Known gaps
 
@@ -124,8 +137,12 @@ Honest, and each with where it closes.
   loopback. Anyone with loopback access to the host is already inside the local trust boundary.
 - **The local token is a loopback trust boundary.** Its file is owner-only; a shared host where
   another account can read the operator's config directory has no defence here.
-- **An accepted hook request on 6156 leaves no line.** Hook requests come with every tool call,
-  so they aren't logged one by one; a refused one is (an `Origin`, a 401, a failed TLS handshake).
-  In plain mode, with no tokens, a device that reached 6156 could post hooks unrecorded.
+- **An accepted hook request leaves no line unless it adds a session**, on 6156 or through the
+  front on 6155 (MAR-122). Hook requests come with every tool call, so they aren't logged one by
+  one; a refused one is (an `Origin`, a 401, a failed TLS handshake), and so is one that registers a
+  new session (MAR-127, above). In plain mode, with no tokens, a device that reached either port
+  could post hooks for a session it had already registered, unrecorded. Through the front, the hook
+  listener sees the front's loopback address, not the client's, so the new-session line names
+  `127.0.0.1` for those until the front passes the client's address on; the token is what it checks.
 - **Not yet run outside loopback tests**: no IPv6 run, no Windows run of TLS or pairing, not yet on
   Murph with a real paired machine.
