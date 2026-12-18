@@ -16,6 +16,64 @@ use std::time::{Duration, Instant};
 const HOOK_INPUT: &str = r#"{"session_id":"itest-claude","cwd":"/tmp/proj"}"#;
 const HOOKS_JSON: &str = include_str!("../../../plugins/marshal-shim/hooks/hooks.json");
 
+/// How long a hook or waiter a test started may take to exit (MAR-129). A
+/// waiter retries for as long as it can't reach its daemon, so a test that
+/// waited for one unbounded hung, with no loopback, instead of failing.
+const EXIT_WITHIN: Duration = Duration::from_secs(30);
+
+/// `child`'s output once it exits, or a panic (with it killed) after `within`.
+fn output_within(mut child: std::process::Child, within: Duration) -> std::process::Output {
+    let deadline = Instant::now() + within;
+    while child.try_wait().expect("try_wait").is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().expect("wait after kill");
+            panic!(
+                "marshal-shim still running after {within:?}; it printed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().expect("wait")
+}
+
+/// Accept one connection on `listener`, or panic within `within` (MAR-129).
+fn accept_within(listener: &TcpListener, within: Duration) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + within;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                listener.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "no client connected within {within:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("accept: {e}"),
+        }
+    }
+}
+
+/// The first line `out` prints, or a panic after `within` (MAR-129).
+fn first_line_within(out: std::process::ChildStdout, within: Duration) -> String {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufRead::read_line(&mut BufReader::new(out), &mut line);
+        let _ = tx.send(line);
+    });
+    rx.recv_timeout(within)
+        .unwrap_or_else(|_| panic!("nothing printed within {within:?}"))
+}
+
 /// What the fake listener saw: the request line and the body.
 struct Seen {
     request_line: String,
@@ -90,7 +148,7 @@ fn run_hook_with_agent(args: &[&str], base: &str, agent: Option<&str>) -> String
         .unwrap()
         .write_all(HOOK_INPUT.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().expect("wait");
+    let out = output_within(child, EXIT_WITHIN);
     assert!(out.status.success(), "claude-hook must exit 0");
     String::from_utf8(out.stdout).unwrap()
 }
@@ -267,7 +325,7 @@ fn waiter_prints_mail_to_stderr_and_exits_2() {
     let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>\n";
     let (base, seen) = fake_hook_listener(inbox);
     let config = temp_config("waiter-mail");
-    let out = spawn_waiter(&base, &config).wait_with_output().unwrap();
+    let out = output_within(spawn_waiter(&base, &config), EXIT_WITHIN);
     let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
 
     assert!(
@@ -307,13 +365,13 @@ fn a_refused_waiter_tells_the_session_once_per_cause() {
     let base = refusing_listener(2);
     let config = temp_config("waiter-refused");
 
-    let first = spawn_waiter(&base, &config).wait_with_output().unwrap();
+    let first = output_within(spawn_waiter(&base, &config), EXIT_WITHIN);
     assert_eq!(first.status.code(), Some(2));
     let stderr = String::from_utf8(first.stderr).unwrap();
     assert!(stderr.contains("403"), "{stderr}");
 
     // Stop runs the hook again: no second wake, or it would loop.
-    let second = spawn_waiter(&base, &config).wait_with_output().unwrap();
+    let second = output_within(spawn_waiter(&base, &config), EXIT_WITHIN);
     assert_eq!(second.status.code(), Some(0));
     assert!(second.stderr.is_empty());
 }
@@ -330,12 +388,7 @@ fn a_refused_watch_says_so_on_stdout_where_monitor_sees_it() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn marshal-shim watch");
-    let mut line = String::new();
-    std::io::BufRead::read_line(
-        &mut std::io::BufReader::new(child.stdout.take().unwrap()),
-        &mut line,
-    )
-    .unwrap();
+    let line = first_line_within(child.stdout.take().unwrap(), EXIT_WITHIN);
     let _ = child.kill();
     let _ = child.wait();
     assert!(line.contains("403"), "{line}");
@@ -348,9 +401,9 @@ fn second_waiter_for_a_session_exits_quietly() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let config = temp_config("waiter-lock");
     let mut first = spawn_waiter(&base, &config);
-    let _held = listener.accept().unwrap();
+    let _held = accept_within(&listener, EXIT_WITHIN);
 
-    let second = spawn_waiter(&base, &config).wait_with_output().unwrap();
+    let second = output_within(spawn_waiter(&base, &config), EXIT_WITHIN);
     let _ = first.kill();
     let _ = first.wait();
     assert_eq!(second.status.code(), Some(0));
@@ -414,9 +467,7 @@ fn a_waiter_that_cant_reach_its_daemon_hands_over_to_a_newer_one() {
 
     let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>\n";
     let (base, _seen) = fake_hook_listener(inbox);
-    let newer = spawn_waiter_at(&base, &config, "15", &[])
-        .wait_with_output()
-        .unwrap();
+    let newer = output_within(spawn_waiter_at(&base, &config, "15", &[]), EXIT_WITHIN);
     assert_eq!(
         newer.status.code(),
         Some(2),
@@ -430,7 +481,7 @@ fn a_waiter_that_cant_reach_its_daemon_hands_over_to_a_newer_one() {
         Duration::from_secs(10),
         || old.try_wait().unwrap().is_some(),
     );
-    let old = old.wait_with_output().unwrap();
+    let old = output_within(old, EXIT_WITHIN);
     assert_eq!(old.status.code(), Some(0));
     // Not delivering, it says what went wrong where Claude logs it.
     let said = String::from_utf8(old.stderr).unwrap();
@@ -459,7 +510,7 @@ fn a_waiter_that_cant_reach_its_daemon_tells_the_session_once() {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let first = first.wait_with_output().unwrap();
+    let first = output_within(first, EXIT_WITHIN);
     let stderr = String::from_utf8(first.stderr).unwrap();
     assert_eq!(first.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("can't reach its daemon"), "{stderr}");
@@ -473,7 +524,7 @@ fn a_waiter_that_cant_reach_its_daemon_tells_the_session_once() {
         "the second waiter woke the session again"
     );
     second.kill().unwrap();
-    let out = second.wait_with_output().unwrap();
+    let out = output_within(second, EXIT_WITHIN);
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(!stderr.contains("won't repeat"), "{stderr}");
 }
@@ -507,7 +558,7 @@ fn mail_after_a_failed_poll_reaches_the_agent_without_the_waiters_diagnostics() 
         Duration::from_secs(20),
         || child.try_wait().unwrap().is_some(),
     );
-    let out = child.wait_with_output().unwrap();
+    let out = output_within(child, EXIT_WITHIN);
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(!stderr.contains("retrying"), "{stderr}");
@@ -578,7 +629,7 @@ fn a_closed_monitor_pipe_leaves_delivered_mail_unacknowledged() {
         .spawn()
         .unwrap();
     drop(child.stdout.take());
-    assert!(child.wait().unwrap().success());
+    assert!(output_within(child, EXIT_WITHIN).status.success());
     assert!(requests.recv_timeout(Duration::from_millis(500)).is_err());
 }
 
@@ -596,7 +647,7 @@ fn a_replacement_waiter_takes_over_after_the_old_process_releases_its_lock() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let config = temp_config("waiter-takeover");
     let mut old = spawn_waiter(&base, &config);
-    let (held, _) = listener.accept().unwrap();
+    let held = accept_within(&listener, EXIT_WITHIN);
     let mut replacement = support::shim(support::shared_home())
         .args(["claude-hook", "wait"])
         .env("MARSHAL_BASE_URL", &base)
@@ -644,7 +695,7 @@ fn a_replacement_waiter_takes_over_after_the_old_process_releases_its_lock() {
         reply.len()
     )
     .unwrap();
-    let out = replacement.wait_with_output().unwrap();
+    let out = output_within(replacement, EXIT_WITHIN);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(String::from_utf8(out.stderr).unwrap().trim(), reply);
 }
@@ -779,7 +830,7 @@ fn run_prompt_submit(base: &str, config: &std::path::Path, transcript: &std::pat
         .unwrap()
         .write_all(input.as_bytes())
         .unwrap();
-    assert!(child.wait_with_output().unwrap().status.success());
+    assert!(output_within(child, EXIT_WITHIN).status.success());
 }
 
 fn requests(seen: &mpsc::Receiver<Seen>) -> Vec<Seen> {
@@ -795,7 +846,7 @@ fn the_waiter_acks_mail_it_hands_on_as_offered() {
     let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>\n";
     let (base, seen) = routed_listener(2, inbox, &[OFFERED_ID]);
     let config = temp_config("waiter-offered");
-    let out = spawn_waiter(&base, &config).wait_with_output().unwrap();
+    let out = output_within(spawn_waiter(&base, &config), EXIT_WITHIN);
     assert_eq!(out.status.code(), Some(2));
 
     let seen = requests(&seen);
@@ -1024,7 +1075,7 @@ fn the_waiter_doesnt_hand_on_mail_its_transcript_already_shows() {
     let mut waiter = spawn_waiter_with(&base, &config, &wait_input("Stop", &transcript));
     let seen = requests(&seen);
     let _ = waiter.kill();
-    let out = waiter.wait_with_output().unwrap();
+    let out = output_within(waiter, EXIT_WITHIN);
 
     let ack = seen
         .iter()

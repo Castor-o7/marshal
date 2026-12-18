@@ -2128,7 +2128,13 @@ mod registration_tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let client = MykoClient::new();
             client.set_address(Some(format!("ws://{}", listener.local_addr().unwrap())));
-            let (stream, _) = listener.accept().await.unwrap();
+            // Bounded (MAR-129): the client retries forever, so with no
+            // loopback an unbounded accept hung this test instead of failing it.
+            let (stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                    .await
+                    .expect("no client connected within 10 s")
+                    .unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             let current: Arc<Mutex<Session>> = Arc::new(Mutex::new(
                 serde_json::from_value(
