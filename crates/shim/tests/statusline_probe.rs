@@ -17,8 +17,12 @@ use std::{
 
 /// Run the statusline for `session` against a "daemon" that only counts
 /// connections, and return what it printed and how many connections it made.
+///
+/// The listener is on 127.0.0.2, not 127.0.0.1: other tests' shims redial
+/// 127.0.0.1 ports their daemons have let go, and one that lands on this
+/// listener's port would be counted as the statusline's.
 fn render(home: &std::path::Path, session: &str, heartbeat: Option<&str>) -> (String, usize) {
-    let daemon = TcpListener::bind("127.0.0.1:0").expect("bind the counting daemon");
+    let daemon = TcpListener::bind("127.0.0.2:0").expect("bind the counting daemon");
     daemon.set_nonblocking(true).expect("nonblocking");
     let address = format!("ws://{}/myko", daemon.local_addr().unwrap());
     let config = home.join("config").join("marshal");
