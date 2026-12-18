@@ -15,14 +15,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A loopback address nothing else in the suite dials. macOS configures only
+/// 127.0.0.1 on lo0, so there the test keeps 127.0.0.1 and its small chance of
+/// counting a stray redial.
+#[cfg(not(target_os = "macos"))]
+const COUNTING_HOST: &str = "127.0.0.2";
+#[cfg(target_os = "macos")]
+const COUNTING_HOST: &str = "127.0.0.1";
+
 /// Run the statusline for `session` against a "daemon" that only counts
 /// connections, and return what it printed and how many connections it made.
 ///
-/// The listener is on 127.0.0.2, not 127.0.0.1: other tests' shims redial
-/// 127.0.0.1 ports their daemons have let go, and one that lands on this
-/// listener's port would be counted as the statusline's.
+/// The listener is on [`COUNTING_HOST`], not 127.0.0.1 where it can be: other
+/// tests' shims redial 127.0.0.1 ports their daemons have let go, and one that
+/// lands on this listener's port would be counted as the statusline's.
 fn render(home: &std::path::Path, session: &str, heartbeat: Option<&str>) -> (String, usize) {
-    let daemon = TcpListener::bind("127.0.0.2:0").expect("bind the counting daemon");
+    let daemon = TcpListener::bind((COUNTING_HOST, 0)).expect("bind the counting daemon");
     daemon.set_nonblocking(true).expect("nonblocking");
     let address = format!("ws://{}/myko", daemon.local_addr().unwrap());
     let config = home.join("config").join("marshal");
