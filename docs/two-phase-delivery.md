@@ -192,3 +192,37 @@ follow when the next turn starts (`api-request-blob` with `attachment`/`queued_c
 while busy, and `api-request-blob` with `user` for mail sent while idle). A test fails if Claude Code
 changes those shapes, which is the cue to re-record.
 
+
+## What a sender is told (MAR-149, 2026-12-18)
+
+From rugged-gull's 0xF findings M5–M7. Two problems: a send said `"delivered": true` for mail nobody had seen,
+and the states that were true (`live_push: unavailable`, `wake: unobserved`) read like failures.
+
+- **A send says how the message gets there, not that it got there.**
+  - The send tool's JSON has `persisted: true` and a new `reaches` field. `delivered` and `delivery` are gone.
+    No consumer parsed them: Rally, the cockpit (YggdrasilSystem), marshal-launch and the three plugins were
+    checked on 12-18. `delivered_live` stays for compatibility.
+  - The values of `reaches`:
+    - `live`: the push landed;
+    - `waiter`: an idle recipient's waiter holds `/hook/wait` and starts a turn with it;
+    - `next_hook`: the recipient's hooks read its mail within the last 10 minutes
+      (`recipient_heard_secs_ago`, from its `last_heard_at`, MAR-134), so it reads this at its next tool call
+      or prompt;
+    - `unknown`: neither. Its hooks may not be installed, or it may be stuck. The output's `next_step` says
+      not to resend and to tell the operator: nothing arrives until someone prompts it (a1's 13 hours, 12-16).
+  - The daemon sends `recipientHeardAt` beside the old fields. An older shim ignores it, and a newer shim
+    reading an older daemon gets `unknown`. `WakeStatus` gained no variant, because an older shim couldn't
+    parse one.
+- **Whether it was seen is the sender's view.** `marshal://messages?sent=true` gives each direct message's
+  recipient `offered` (handed over by its waiter and not yet confirmed in its transcript) and `read` (seen).
+- **A broadcast counts `members`, not deliveries.** The tool's `delivered_count` is now `members`, with a
+  `reaches` line. Room mail reaches members as a DM does (MAR-108), except `everyone`, which stays ambient.
+  The plugins' broadcast text now says "stored for its N members (not yet seen)" instead of "delivered N/M".
+- **"Stop hook blocking error" (M7) is Claude Code's label, not Marshal's.**
+  - The waiter is an `asyncRewake` hook: it writes the inbox to stderr and exits 2. That's the only documented
+    way for a hook to start a turn in an idle session.
+  - Claude Code's hook docs call what the model gets "a system reminder". The words "Stop hook blocking error
+    from command …" are the harness's rendering of a Stop-registered hook's exit 2, and no documented field
+    changes them. Stop's `additionalContext` is "non-error feedback", but it isn't a wake.
+  - So the label stays. The block it wraps starts with `<marshal_inbox …>` and the peer-message notice, which
+    say what it is.

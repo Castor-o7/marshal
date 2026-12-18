@@ -167,6 +167,8 @@ export interface SendMessageResult {
   wake?: "not_needed" | "unobserved";
   /** Compatibility alias for livePush === "delivered"; not wake status. */
   deliveredLive: boolean;
+  /** When the recipient's hooks last read its mail (MAR-149); absent from older daemons. */
+  recipientHeardAt?: number;
 }
 
 export interface BroadcastMessageResult {

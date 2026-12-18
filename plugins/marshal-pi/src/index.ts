@@ -455,7 +455,7 @@ async function init(pi: ExtensionAPI) {
       try {
         const r = await daemon.broadcast(sessionId, params.room, params.body, params.response_required);
         return {
-          content: [{ type: "text", text: `broadcast to ${r.toRoomName}: delivered ${r.delivered.length}/${r.total}` }],
+          content: [{ type: "text", text: `broadcast to ${r.toRoomName}: stored for its ${r.delivered.length} members (not yet seen)` }],
           details: { toRoom: r.toRoomName, delivered: r.delivered.length, total: r.total },
         };
       } catch (e: unknown) {

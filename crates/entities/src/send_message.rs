@@ -102,6 +102,12 @@ pub struct SendMessageResult {
     /// the synchronous channel push; it does not describe asynchronous wake.
     #[serde(default)]
     pub delivered_live: bool,
+    /// When the recipient's hooks last read its mail (its `last_heard_at`,
+    /// MAR-134), for the sender to tell a busy session, which reads this at
+    /// its next hook, from one nothing has heard from (MAR-149). `None` from
+    /// a daemon before MAR-149, or for a recipient no hook has read for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_heard_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +252,7 @@ impl CommandHandler for SendMessage {
                         live_push: LivePushStatus::Unknown,
                         wake: WakeStatus::Unobserved,
                         delivered_live: false,
+                        recipient_heard_at: None,
                     });
                 }
                 Some(guard)
@@ -395,6 +402,7 @@ impl CommandHandler for SendMessage {
             live_push,
             wake,
             delivered_live,
+            recipient_heard_at: recipient.last_heard_at,
         })
     }
 }

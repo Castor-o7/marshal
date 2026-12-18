@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     message::{GetAllMessages, Message, MessageId},
+    message_offer::{GetAllMessageOffers, MessageOffer, offer_timeout_ms},
     message_read::{GetAllMessageReads, MessageRead},
     room::RoomId,
     room_member::{GetAllRoomMembers, RoomMember},
@@ -141,6 +142,12 @@ pub struct RecipientStatus {
     /// (`acks_pushes`), the daemon writes the mark as soon as a live push is
     /// queued on its connection, so `true` there can mean only "pushed".
     pub read: bool,
+    /// Handed to the recipient (its waiter started a turn with it, MAR-82),
+    /// and not yet confirmed in its transcript: on its way, not yet seen. Goes
+    /// back to `false` when `read` turns `true`, or when the offer lapses and
+    /// the message is offered again (MAR-149).
+    #[serde(default)]
+    pub offered: bool,
 }
 
 const DEFAULT_LIMIT: u32 = 50;
@@ -160,6 +167,13 @@ impl CommandHandler for ReadMessages {
         let messages: Vec<Arc<Message>> = ctx.exec_query(GetAllMessages {})?;
         let memberships: Vec<Arc<RoomMember>> = ctx.exec_query(GetAllRoomMembers {})?;
         let reads: Vec<Arc<MessageRead>> = ctx.exec_query(GetAllMessageReads {})?;
+        let offered_since = chrono::Utc::now().timestamp_millis() - offer_timeout_ms();
+        let offers: Vec<Arc<MessageOffer>> = ctx
+            .exec_query(GetAllMessageOffers {})
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|o| o.offered_at > offered_since)
+            .collect();
 
         // Fast lookups for membership + read state.
         let my_rooms: std::collections::HashSet<RoomId> = memberships
@@ -244,11 +258,18 @@ impl CommandHandler for ReadMessages {
                     .to_session_id
                     .as_ref()
                     .filter(|_| m.from_session_id == me.id)
-                    .map(|to| RecipientStatus {
-                        on_roster: sessions.iter().any(|s| &s.id == to),
-                        read: reads
+                    .map(|to| {
+                        let read = reads
                             .iter()
-                            .any(|r| r.message_id == m.id && &r.session_id == to),
+                            .any(|r| r.message_id == m.id && &r.session_id == to);
+                        RecipientStatus {
+                            on_roster: sessions.iter().any(|s| &s.id == to),
+                            read,
+                            offered: !read
+                                && offers
+                                    .iter()
+                                    .any(|o| o.message_id == m.id && &o.session_id == to),
+                        }
                     }),
                 from_kind: m.from_kind.clone(),
                 from_machine: m.from_machine.clone(),

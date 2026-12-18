@@ -423,6 +423,7 @@ mod tests {
             live_push,
             wake,
             delivered_live: false,
+            recipient_heard_at: None,
         })
     }
 

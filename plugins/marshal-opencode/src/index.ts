@@ -241,7 +241,7 @@ export const MarshalPlugin: Plugin = async (input) => {
         async execute(args, ctx) {
           daemon.registerSession(ctx.sessionID);
           const r = await daemon.broadcast(ctx.sessionID, args.room, args.body, args.response_required);
-          return `broadcast to ${r.toRoomName}: delivered ${r.delivered.length}/${r.total}`;
+          return `broadcast to ${r.toRoomName}: stored for its ${r.delivered.length} members (not yet seen)`;
         },
       }),
 
