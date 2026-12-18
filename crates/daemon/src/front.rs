@@ -178,6 +178,59 @@ pub fn check_myko(head: &Head<'_>, ws_path: &str, allowed: &[String]) -> Result<
 
 /// The public WebSocket path clients dial (`MYKO_WS_PATH`, default `/myko`),
 /// and the secret paths myko itself serves on behind the front.
+/// The header a front puts on a hook request it passes on, naming the client
+/// (MAR-133). Through a front, the hook listener's own peer is the front, on
+/// loopback; it believes this header only from a loopback peer.
+pub const PEER_HEADER: &str = "X-Marshal-Peer";
+
+/// `buf` (a request whose head ends at `end`, as [`read_head`] found it) with
+/// every `X-Marshal-Peer` the client sent removed and one naming `peer`
+/// added, so a client can't name its own address (MAR-133).
+pub fn with_peer_header(buf: &[u8], end: usize, peer: SocketAddr) -> Vec<u8> {
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let mut out = String::with_capacity(end + 64);
+    for (i, line) in head.split("\r\n").enumerate() {
+        let theirs = i > 0
+            && line
+                .split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(PEER_HEADER));
+        if !theirs {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str(&format!("{PEER_HEADER}: {peer}\r\n\r\n"));
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(buf.get(end + 4..).unwrap_or_default());
+    bytes
+}
+
+/// Pass one hook request from `client` to the hook listener at `upstream`
+/// with [`PEER_HEADER`] set, and its reply back: the `--tls` hook port's
+/// forwarder (MAR-133). No line for an accepted request (MAR-112).
+pub async fn pass_hook<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
+    peer: SocketAddr,
+    upstream: SocketAddr,
+) -> std::io::Result<()> {
+    let (buf, end) = match tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client)).await {
+        Ok(Ok(Some(head))) => head,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no request head",
+            ));
+        }
+    };
+    let mut inner = TcpStream::connect(upstream).await?;
+    let _ = inner.set_nodelay(true);
+    inner.write_all(&with_peer_header(&buf, end, peer)).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut inner).await?;
+    Ok(())
+}
+
 /// Whether a request is for the hook listener rather than myko (MAR-122).
 pub fn is_hook_path(path: &str) -> bool {
     path.starts_with("/hook/") || path == "/pair"
@@ -405,7 +458,14 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
         origin_verdict(origin)
     );
     if let Some(hooks) = to_hooks {
-        return forward_hook(client, peer, hooks, &buf, &what).await;
+        return forward_hook(
+            client,
+            peer,
+            hooks,
+            &with_peer_header(&buf, end, peer),
+            &what,
+        )
+        .await;
     }
     let mut inner = match TcpStream::connect(upstream).await {
         Ok(inner) => inner,
@@ -456,7 +516,8 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// The status code on a response head's first line.
-/// Pass a hook request to the hook listener as it came, and its reply back.
+/// Pass a hook request to the hook listener, with [`PEER_HEADER`] set
+/// (MAR-133), and its reply back.
 /// No line for it: it's one per tool call (MAR-112). A `/hook/wait` is held
 /// open for minutes, so nothing here waits on the reply.
 async fn forward_hook<S: AsyncRead + AsyncWrite + Unpin>(
@@ -529,6 +590,122 @@ pub fn pick_loopback(ipv6: bool) -> std::io::Result<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hook_request_names_its_client_and_never_the_one_the_client_wrote() {
+        let req = "POST /hook/prompt-submit HTTP/1.1\r\nHost: h\r\nX-Marshal-Peer: 203.0.113.9:1\r\n\
+                   x-marshal-peer: 10.9.9.9:2\r\nContent-Length: 2\r\n\r\n{}";
+        let end = req.find("\r\n\r\n").unwrap();
+        let peer: SocketAddr = "192.0.2.77:50406".parse().unwrap();
+        let out = String::from_utf8(with_peer_header(req.as_bytes(), end, peer)).unwrap();
+        assert!(
+            !out.contains("203.0.113.9") && !out.contains("10.9.9.9"),
+            "{out}"
+        );
+        assert_eq!(out.matches("X-Marshal-Peer").count(), 1, "{out}");
+        assert!(
+            out.starts_with("POST /hook/prompt-submit HTTP/1.1\r\nHost: h\r\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("Content-Length: 2\r\nX-Marshal-Peer: 192.0.2.77:50406\r\n\r\n{}"),
+            "{out}"
+        );
+    }
+
+    /// The front on 6155, plain or TLS: `tls.rs` hands its decrypted stream
+    /// to this same `gate_and_forward`, so one test covers both (MAR-133).
+    #[tokio::test]
+    async fn the_websocket_ports_front_replaces_a_hooks_claimed_peer() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut s, _) = tokio::time::timeout(Duration::from_secs(10), upstream.accept())
+                .await
+                .expect("the front never connected")
+                .unwrap();
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !String::from_utf8_lossy(&got).ends_with("{}") {
+                let n = s.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&chunk[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(got).unwrap()
+        });
+        let (mut client, server) = tokio::io::duplex(4096);
+        let peer: SocketAddr = "198.51.100.4:3333".parse().unwrap();
+        let unused: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let front = tokio::spawn(gate_and_forward(server, peer, unused, Some(at)));
+        client
+            .write_all(
+                b"POST /hook/prompt-submit HTTP/1.1\r\nX-MARSHAL-PEER: 203.0.113.9:1\r\n\
+                  Content-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(10), seen)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            got.contains("X-Marshal-Peer: 198.51.100.4:3333\r\n"),
+            "{got}"
+        );
+        assert!(!got.contains("203.0.113.9"), "{got}");
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(10), front).await;
+    }
+
+    #[tokio::test]
+    async fn the_tls_hook_forwarder_names_the_client_too() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = upstream.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut s, _) = tokio::time::timeout(Duration::from_secs(10), upstream.accept())
+                .await
+                .expect("the forwarder never connected")
+                .unwrap();
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !String::from_utf8_lossy(&got).ends_with("{}") {
+                let n = s.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&chunk[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(got).unwrap()
+        });
+        let (mut client, server) = tokio::io::duplex(4096);
+        let peer: SocketAddr = "192.0.2.5:4242".parse().unwrap();
+        let pass = tokio::spawn(pass_hook(server, peer, at));
+        client
+            .write_all(
+                b"POST /hook/session-start HTTP/1.1\r\nX-Marshal-Peer: 203.0.113.9:1\r\n\
+                  Content-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(10), seen)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got.contains("X-Marshal-Peer: 192.0.2.5:4242\r\n"), "{got}");
+        assert!(!got.contains("203.0.113.9"), "{got}");
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(10), pass).await;
+    }
+
     use super::*;
 
     const WS: &str =
