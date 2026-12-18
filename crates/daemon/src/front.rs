@@ -186,6 +186,11 @@ pub const PEER_HEADER: &str = "X-Marshal-Peer";
 /// `buf` (a request whose head ends at `end`, as [`read_head`] found it) with
 /// every `X-Marshal-Peer` the client sent removed and one naming `peer`
 /// added, so a client can't name its own address (MAR-133).
+///
+/// The hook listener must keep parsing heads as [`Head::parse`] does and
+/// serving one request per connection, or this strip can be bypassed: a line
+/// this function and the listener split differently, or a second request on
+/// a forwarded connection, would reach the listener with the client's header.
 pub fn with_peer_header(buf: &[u8], end: usize, peer: SocketAddr) -> Vec<u8> {
     let head = String::from_utf8_lossy(&buf[..end]);
     let mut out = String::with_capacity(end + 64);
