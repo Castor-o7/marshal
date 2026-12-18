@@ -8,9 +8,11 @@
 //! - the launch connects and the agent joins: a stand-in harness making
 //!   Claude's hook calls through a real `marshal-shim`, over `https://`;
 //! - the first task is sent, and the agent reads it through its hooks;
-//! - the launcher's own row is deleted once it has sent (its DeleteSession,
-//!   which MAR-152 made answer under auth), so `launch` returns at all;
-//! - stop hangs the harness up and its session-end hook clears its row.
+//! - the launcher's DeleteSession of its own row answers `deleted: true`
+//!   (MAR-152 made it answer under auth; before, it went unanswered);
+//! - stop hangs the harness up and its session-end hook clears its row;
+//! - nothing was refused, and a client with no bearer is (so the test can't
+//!   pass with auth off).
 //!
 //! The daemon and shim are this workspace's, from beside the `marshal-launch`
 //! this test was built with (`cargo test --workspace` builds them), or
@@ -159,6 +161,13 @@ fn a_launch_to_a_tls_daemon_joins_sends_its_first_task_and_returns() {
         .block_on(marshal_launch::launch(&tmux, &plan))
         .unwrap_or_else(|e| panic!("launch: {e:#}\nDaemon log:\n{}", daemon.log_text()));
 
+    assert_eq!(
+        outcome.launcher_row_deleted,
+        Some(true),
+        "the launcher's DeleteSession of its own row. Daemon log:\n{}",
+        daemon.log_text()
+    );
+
     // The joined row is the one the agent's hooks registered over https.
     let pane = server.pane("tls-agent");
     let session_id = outcome.joined.session_id.clone();
@@ -228,9 +237,45 @@ fn a_launch_to_a_tls_daemon_joins_sends_its_first_task_and_returns() {
     });
     assert_eq!(tmux.status("tls-agent").unwrap(), Some(false));
 
-    // Nothing in the log says the launcher or the agent was refused.
-    let log = daemon.log_text();
-    assert!(!log.contains("[auth] refused"), "{log}");
+    // Nothing in the log says the launcher, the agent or the observer was
+    // refused: a write (MAR-147, MAR-155), a kept binding (MAR-145), a hook
+    // registration, or a connection.
+    // RealDaemon's readiness probe opens each port and closes it, which the
+    // front logs as a handshake ended at once ("tls handshake eof"); only
+    // those lines are passed over.
+    let log: String = daemon
+        .log_text()
+        .lines()
+        .filter(|l| !l.ends_with("a TLS handshake that failed (tls handshake eof)"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    for refusal in [
+        "[auth] refused",
+        "refused for",
+        "held by another principal",
+        "] refused ",
+    ] {
+        assert!(!log.contains(refusal), "{refusal:?} in the log:\n{log}");
+    }
+
+    // And auth is on: the same tunnel with no bearer doesn't connect.
+    let stranger = MykoClient::new();
+    stranger.set_address(Some(
+        marshal_tls::dial(&daemon.address, &sources)
+            .unwrap()
+            .address()
+            .to_string(),
+    ));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !matches!(
+            stranger.connection_status_sync(),
+            ConnectionStatus::Connected(_)
+        ),
+        "a client with no bearer connected. Daemon log:\n{}",
+        daemon.log_text()
+    );
+    drop(stranger);
 
     drop(client);
     let _ = std::fs::remove_dir_all(&root);

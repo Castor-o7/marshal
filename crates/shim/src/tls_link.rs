@@ -5,8 +5,8 @@
 //! what only the shim does: `pair`, `unpair`, and pinned HTTPS for the hooks.
 //!
 //! - myko's client can't be handed a certificate verifier, so a `wss://`
-//!   daemon address is served through a loopback tunnel: [`myko_address`]
-//!   returns the plain `ws://` address of its local end.
+//!   daemon address is served through a loopback tunnel: [`connect`]
+//!   dials the plain `ws://` address of its local end.
 //! - The hook subcommands speak blocking HTTP, so [`connect_https`] wraps
 //!   their TCP stream in pinned TLS directly.
 //!
@@ -69,10 +69,14 @@ pub fn bearer() -> Option<String> {
 }
 
 /// Point `client` at `address`, through the TLS tunnel when it's `wss://`
-/// with a pin, and give it this machine's bearer when there is one.
+/// with a pin, and give it this machine's bearer when there is one and the
+/// connection keeps it off the wire: over TLS, or to this host (MAR-158,
+/// the rule the hooks use).
 pub fn connect(client: &myko::client::MykoClient, address: String) {
-    client.set_address(Some(myko_address(address)));
-    if let Some(token) = bearer()
+    let (dial, carries_bearer) = dial(address);
+    client.set_address(Some(dial));
+    if carries_bearer
+        && let Some(token) = bearer()
         && let Err(e) = client.set_bearer_token(token)
     {
         log::warn!("[marshal-shim] can't set the bearer token: {e}");
@@ -181,24 +185,26 @@ fn post_pinned(authority: &str, path: &str, body: &str, pin: &str) -> io::Result
     }
 }
 
-/// The address myko's client should dial for `address`. A plain address comes
-/// back as it is. A `wss://` one, with a pin set, comes back as the `ws://`
-/// address of a loopback tunnel to it. Without a pin it comes back unchanged:
-/// that's a TLS proxy with a certificate the system trusts, as before MAR-23
-/// (and a `--tls` daemon's self-signed certificate is refused, as it should be).
-pub fn myko_address(address: String) -> String {
+/// The address myko's client should dial for `address`, and whether that
+/// connection may carry the bearer. A plain address comes back as it is. A
+/// `wss://` one, with a pin set, comes back as the `ws://` address of a
+/// loopback tunnel to it. Without a pin it comes back unchanged: that's a TLS
+/// proxy with a certificate the system trusts, as before MAR-23 (and a
+/// `--tls` daemon's self-signed certificate is refused, as it should be).
+fn dial(address: String) -> (String, bool) {
     match marshal_tls::dial(&address, &sources()) {
-        Ok(marshal_tls::Dial::Plain(address) | marshal_tls::Dial::Tunnel(address)) => address,
-        Ok(marshal_tls::Dial::NoPin(address)) => {
+        Ok(dial @ marshal_tls::Dial::NoPin(_)) => {
             log::debug!(
                 "[marshal-shim] {address}: no {PIN_ENV} or {PIN_FILE}, so TLS is left to the \
                  system's certificates"
             );
-            address
+            (dial.address().to_string(), dial.carries_bearer())
         }
+        Ok(dial) => (dial.address().to_string(), dial.carries_bearer()),
         Err(e) => {
             log::error!("[marshal-shim] {e}");
-            address
+            let carries = marshal_tls::is_loopback_address(&address);
+            (address, carries)
         }
     }
 }
@@ -227,8 +233,8 @@ mod tests {
     #[test]
     fn a_plain_address_is_left_alone() {
         assert_eq!(
-            myko_address("ws://127.0.0.1:6155".into()),
-            "ws://127.0.0.1:6155"
+            dial("ws://127.0.0.1:6155".into()),
+            ("ws://127.0.0.1:6155".to_string(), true)
         );
     }
 

@@ -443,6 +443,47 @@ pub enum Dial {
     NoPin(String),
 }
 
+impl Dial {
+    /// The address to hand myko's client.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        match self {
+            Dial::Plain(a) | Dial::Tunnel(a) | Dial::NoPin(a) => a,
+        }
+    }
+
+    /// Whether this machine's bearer may go on this connection: only where it
+    /// can't be read off the wire, over TLS (the tunnel, or `wss://` to a proxy)
+    /// or to this host, as the shim's hooks already decide (MAR-81). A plain
+    /// `ws://` daemon elsewhere checks no token, and a host that ever ran
+    /// `--tls` has a `local-token` that mustn't cross the network in clear.
+    #[must_use]
+    pub fn carries_bearer(&self) -> bool {
+        match self {
+            Dial::Tunnel(_) | Dial::NoPin(_) => true,
+            Dial::Plain(address) => is_loopback_address(address),
+        }
+    }
+}
+
+/// Whether a plain address (`ws://host:port/path`, or `host:port` with no
+/// scheme) names this host: a loopback IP or `localhost`.
+#[must_use]
+pub fn is_loopback_address(address: &str) -> bool {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Why an address can't be dialled.
 #[derive(Debug)]
 pub enum DialError {
@@ -748,6 +789,29 @@ mod tests {
             "{message}"
         );
         assert!(message.ends_with("marshal/tls-pin"), "{message}");
+    }
+
+    #[test]
+    fn the_bearer_goes_only_over_tls_or_to_this_host() {
+        for (address, carries) in [
+            ("ws://127.0.0.1:6155", true),
+            ("ws://localhost:6155/myko", true),
+            ("ws://[::1]:6155", true),
+            ("127.0.0.1:6155", true),
+            ("ws://murph:6155", false),
+            ("ws://10.77.0.1:6155", false),
+            ("ws://[fd77::1]:6155", false),
+            ("murph.local:6155", false),
+            ("ws://localhost.evil.example:6155", false),
+        ] {
+            assert_eq!(
+                Dial::Plain(address.into()).carries_bearer(),
+                carries,
+                "{address}"
+            );
+        }
+        assert!(Dial::Tunnel("ws://127.0.0.1:40000".into()).carries_bearer());
+        assert!(Dial::NoPin("wss://proxy.example".into()).carries_bearer());
     }
 
     #[test]
