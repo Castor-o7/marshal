@@ -734,6 +734,12 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   never saw it. Now the window reaches back to the session's `last_heard_at`, which the daemon stamps
   whenever it reads the session's mail (always when it offers some, else once a minute), floored at
   24 h; a session never heard gets the hour. The Codex bridge wakes on the same window.
+- [x] **MAR-139: A working session whose shim dropped is kept while it hooks.** The rest of muster's
+  MUS-54 (daemon review candidate 2). A session whose client is gone was kept past its grace only while
+  it held a wait (MAR-6); a busy agent mid-turn was reaped at 60 s. Now, past the grace, one whose last
+  hook came after the drop and within `KEPT_STALE_AFTER` (10 min) stays, as the same client-bound row
+  (not demoted to a pull row as muster did), and is reaped once silent that long. A session a successor
+  has taken over is never kept. "Keeping session …" is logged once per drop.
 - [x] **MAR-136: Session writes are serialised.** Every writer of a Session row read the whole row and
   wrote it all back (myko has no field-level write), and only registration held a lock, so a shim's
   setter racing a hook's registration or the daemon's stamp lost one's change, and a setter that read
