@@ -157,6 +157,13 @@ Honest, and each with where it closes.
   it's reaped or forgotten (`marshal-daemon forget`), with a journal line saying so. The limit: a
   row's host is attested only for a paired machine. So a host session that had declared some
   other machine's name before MAR-145 can't be taken back by the host. It waits for the reap.
+  The host compared is the daemon's own hostname. So a local session whose shim was started
+  with a different `MARSHAL_HOST` has a row naming neither this host nor a paired machine. After
+  the first start with MAR-145 it's refused, with a journal line naming its host, until it's
+  forgotten: `marshal-daemon forget <session>` drops the row. Once the forget hold ends (10
+  minutes, `MARSHAL_FORGET_HOLD_SECS`), the session's next hook registers it afresh, held by its
+  caller. A session registered after MAR-145 is held by whoever
+  registered it, whatever host it declares, so this applies only to rows that predate the file.
 - **Connection caps and send allowances are off unless configured** (MAR-88). With them unset, one
   paired machine can open as many connections and send as many messages as it likes.
   `MARSHAL_MAX_CONNECTIONS` and `MARSHAL_MAX_CONNECTIONS_PER_PEER` cap the open connections in
