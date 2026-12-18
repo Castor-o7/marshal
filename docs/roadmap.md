@@ -333,12 +333,13 @@ to myko itself, not on a patched myko-server. The fork pins #129 by `rev` until 
 as a draft PR (MAR-38), and its answers may still change them. Every piece is opt-in: plain mode
 stays the default and behaves as it does today.
 
-- [ ] **MAR-37: Security: Try myko#129 against the threat model, and take it on the fork.** Done
+- [x] **MAR-37: Security: Try myko#129 against the threat model, and take it on the fork.** Done
   when: #129's auth provider has been tried with Marshal's commands against muster's four attackers
   (a web page, one compromised session, a LAN device, a stolen machine), with the result in
   [myko-129-review-notes.md](myko-129-review-notes.md) (#81, #87); and the fork's myko crates are
   pinned to #129 with `myko-auth`'s licence allowed in `deny.toml` and the threat-model tests in CI
-  (#97). The operator shelved the draft comment for #129 (2026-11-09): it isn't posted.
+  (#97). The operator shelved the draft comment for #129 (2026-11-09): it isn't posted. Done (#97),
+  merged in f1ea2013.
 - [ ] **MAR-38: Security: Offer opt-in authentication upstream as a draft PR on myko#129.** The
   operator chose a PR over a design issue (2026-11-09). The draft issue text
   ([upstream-auth-issue-draft.md](upstream-auth-issue-draft.md)) becomes the PR's description.
@@ -695,6 +696,14 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `unknown` still 60 s; the grace follows the host, not the peer address, so a remote host through a loopback
   tunnel is still remote; the README says so, with the trade-off that a dead remote row lingers up to 20 minutes;
   with cleanup tests of each.
+- [ ] **MAR-111: Docs: A remote client's address, and what to check when it can't connect.** From the a1
+  outage (2026-12-17): a1 couldn't reach Murph after Murph came back from a reboot on another DHCP address
+  (192.168.1.241 had been taken by another device, so Murph took .245); every shim, 0.60.2 to upstream 0.70.0,
+  still talked to the live build. Done when: the README's "Configuring the daemon address" gives the shim's
+  order (the `daemon-address` file before `MARSHAL_DAEMON_ADDRESS`, so a stale file wins), says a
+  `.mcp.json` `env` doesn't reach the hooks, and has a checklist for a remote client that can't connect:
+  `marshal-shim doctor`, the address in use, the daemon host's DHCP address, both ports and the host's
+  firewall, the daemon's `[front]`/`[hook] refused` lines, and `allowed-senders`.
 - [ ] **MAR-106: Later: The roster's liveness fields say what they measure.** From the 0xF triage (item 18;
   chipper-chipmunk finding 7): `last_activity_at`'s doc claimed periodic heartbeats, which don't exist, and a
   consumer measuring effort from `last_tool` or `pid` reads the shim. Done when: the docs on `Session.pid`,

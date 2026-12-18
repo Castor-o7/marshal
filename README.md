@@ -424,21 +424,65 @@ Prime Agent ── marshal-prime-agent extension ─┘          └── marsh
 
 ## Configuring the daemon address
 
-Marshal clients default to `ws://localhost:6155`. To point one elsewhere, set
-`MARSHAL_DAEMON_ADDRESS` in the shell that launches the harness. For Claude
-Code, you can instead pin it in a per-project `.mcp.json`:
+Marshal clients default to `ws://localhost:6155`. The shim takes the first of these that's set:
 
-```json
-{
-  "mcpServers": {
-    "marshal": {
-      "env": { "MARSHAL_DAEMON_ADDRESS": "ws://10.0.0.5:6155" }
-    }
-  }
-}
+1. the `daemon-address` file in its config directory: `$XDG_CONFIG_HOME/marshal/daemon-address`,
+   else `~/.config/marshal/daemon-address` (macOS included), or `%APPDATA%\marshal\daemon-address`
+   on Windows; its first line is the address;
+2. `MARSHAL_DAEMON_ADDRESS`;
+3. `MYKO_ADDRESS` (the old name);
+4. `ws://localhost:6155`.
+
+The file wins over the variable. A machine with a stale `daemon-address` file keeps dialling the old
+address whatever you export, so after the daemon's host moves, fix the file (or delete it), not just
+the variable. `marshal-shim --help` prints this order too.
+
+For a machine that talks to a daemon elsewhere, write the file:
+
+```bash
+mkdir -p ~/.config/marshal
+echo ws://10.0.0.5:6155 > ~/.config/marshal/daemon-address
 ```
 
-The daemon's bind address is set with `MARSHAL_BIND` (default `127.0.0.1:6155`, localhost only; set `MARSHAL_BIND=0.0.0.0:6155` to accept other hosts).
+The file reaches every part of the shim: the MCP server and the Claude Code and Codex hooks. The hooks
+find the hook listener from the same address (`ws://host:6155` gives `http://host:6156`;
+`MARSHAL_BASE_URL` overrides that, for a non-default hook port). Exporting `MARSHAL_DAEMON_ADDRESS` in
+the shell that launches the harness works as well, provided no file is in the way. Pinning the address
+in a per-project `.mcp.json` `env` reaches the MCP server only: Claude Code doesn't hand that `env` to
+its hooks, so they fall back to `localhost:6156` and no mail arrives between turns. Use the file or
+the shell instead.
+
+The address may be given with or without `/myko` (and with or without `ws://`): the shim dials
+`/myko` either way, the only path the daemon serves.
+
+The daemon's bind address is set with `MARSHAL_BIND` (default `127.0.0.1:6155`, localhost only; set `MARSHAL_BIND=0.0.0.0:6155` to accept other hosts), and its hook listener's with `MARSHAL_HOOK_BIND` (default `127.0.0.1:6156`): a remote client needs both.
+
+### When a remote client can't connect
+
+Run `marshal-shim doctor` on the client. Its `daemon` line names the URL it tried and whether a
+handshake came back. Then check, in order:
+
+1. **The address the client uses.** `cat ~/.config/marshal/daemon-address` and `echo
+   $MARSHAL_DAEMON_ADDRESS`: the file wins (above).
+2. **The daemon host's address now.** A host on DHCP can come back from a reboot on a different address:
+   if the old one was taken by another device meanwhile, the client dials that device and finds no
+   daemon. On the daemon's host, compare `ip -4 addr` (Linux) or `ipconfig getifaddr en0` (macOS) with
+   what the client uses. A DHCP reservation on the router, or a name the network resolves, keeps the
+   address from moving.
+3. **Both ports are open to the client.** The daemon must listen on a non-loopback address for 6155 and
+   6156 (`MARSHAL_BIND`, `MARSHAL_HOOK_BIND`; `ss -ltn` shows them), and the daemon host's firewall, if
+   it runs one, must allow both from the client. From the client, `nc -vz <host> 6155` and `6156` should
+   connect.
+4. **What the daemon logged.** A connection the daemon turned away is in its log:
+   `[front] refused …` for the WebSocket port (a path other than `/myko`, or a browser `Origin` not
+   in `MARSHAL_ALLOWED_ORIGINS`; the shim sends neither) and `[hook] refused …` for the hook port. If
+   the log shows nothing from the client's address, the connection never reached the daemon: go back
+   to 2 and 3.
+5. **Who may send.** An `allowed-senders` file in the daemon's state directory refuses messages from any
+   machine it doesn't name. The client connects and shows on the roster, but its sends are refused,
+   saying its own machine isn't allowed.
+
+Under `--tls`, a client also needs to be paired: see above.
 
 For a daemon started with `--tls`, give the clients `wss://host:6155` and the daemon's fingerprint (`tls/fingerprint` in its state directory) in `MARSHAL_TLS_PIN`, or in a `tls-pin` file beside `daemon-address`. The hook bridge derives `https://host:6156` from a `wss://` address when a pin is set.
 
