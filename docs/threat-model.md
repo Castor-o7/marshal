@@ -48,8 +48,8 @@ A store that can't be read refuses to start too.
 | Surface | Port | Gate |
 |---|---|---|
 | myko's WebSocket and MCP routes | `MARSHAL_BIND` (6155) | TLS in front (MAR-23); myko#129's provider admits only a bearer the pairing store knows (MAR-24); `SessionBinding` decides what a connection may do as whom (MAR-80) |
-| The hook listener, `/hook/*` | `MARSHAL_HOOK_BIND` (6156) | TLS in front (MAR-23); every request carries a bearer the store knows, else 401; a hook for a session another principal registered gets 403 (MAR-81) |
-| `/pair` on the hook listener | 6156 | TLS; a one-time, expiring invite secret, redeemed once (MAR-24) |
+| The hook listener, `/hook/*` | `MARSHAL_HOOK_BIND` (6156), and 6155 through the front (MAR-122) | TLS in front (MAR-23); every request carries a bearer the store knows, else 401; a hook for a session another principal registered gets 403 (MAR-81) |
+| `/pair` on the hook listener | 6156, and 6155 through the front | TLS; a one-time, expiring invite secret, redeemed once (MAR-24) |
 | myko's own listener | `MARSHAL_MYKO_BIND` (127.0.0.1:6157) | Loopback only, refused if not; reachable only through the TLS front or from the host |
 
 ## How each attacker is handled
@@ -137,8 +137,10 @@ Honest, and each with where it closes.
   loopback. Anyone with loopback access to the host is already inside the local trust boundary.
 - **The local token is a loopback trust boundary.** Its file is owner-only; a shared host where
   another account can read the operator's config directory has no defence here.
-- **An accepted hook request on 6156 leaves no line.** Hook requests come with every tool call,
-  so they aren't logged one by one; a refused one is (an `Origin`, a 401, a failed TLS handshake).
-  In plain mode, with no tokens, a device that reached 6156 could post hooks unrecorded.
+- **An accepted hook request leaves no line**, on 6156 or through the front on 6155 (MAR-122).
+  Hook requests come with every tool call, so they aren't logged one by one; a refused one is (an
+  `Origin`, a 401, a failed TLS handshake). In plain mode, with no tokens, a device that reached
+  either port could post hooks unrecorded. Through the front, the hook listener sees the front's
+  loopback address, not the client's; it uses no peer address, and the token is what it checks.
 - **Not yet run outside loopback tests**: no IPv6 run, no Windows run of TLS or pairing, not yet on
   Murph with a real paired machine.
