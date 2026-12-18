@@ -125,12 +125,14 @@ pub fn acceptor(identity: &Identity) -> io::Result<TlsAcceptor> {
 /// Runs forever. A failed handshake or an unreachable upstream ends only that
 /// connection. With `gate` (myko's listener), each connection passes
 /// [`crate::front`]'s check first (MAR-102); the hook listener checks its own.
+/// `hooks`, on myko's listener, is where the front sends hook requests (MAR-122).
 pub async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     upstream: SocketAddr,
     limits: Option<Arc<crate::limits::ConnLimits>>,
     gate: bool,
+    hooks: Option<SocketAddr>,
 ) {
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -163,7 +165,7 @@ pub async fn serve(
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
             let _place = guard;
-            if let Err(e) = forward(tcp, peer, acceptor, upstream, gate).await {
+            if let Err(e) = forward(tcp, peer, acceptor, upstream, gate, hooks).await {
                 log::debug!("[tls] connection from {peer} ended: {e}");
             }
         });
@@ -176,6 +178,7 @@ async fn forward(
     acceptor: TlsAcceptor,
     upstream: SocketAddr,
     gate: bool,
+    hooks: Option<SocketAddr>,
 ) -> io::Result<()> {
     let _ = tcp.set_nodelay(true);
     let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
@@ -197,7 +200,7 @@ async fn forward(
         }
     };
     if gate {
-        return crate::front::gate_and_forward(tls, peer, upstream).await;
+        return crate::front::gate_and_forward(tls, peer, upstream, hooks).await;
     }
     let mut inner = TcpStream::connect(upstream).await?;
     let _ = inner.set_nodelay(true);
