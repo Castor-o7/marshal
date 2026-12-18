@@ -651,11 +651,13 @@ fn a_send_allowance_refuses_a_flood_with_a_reason() {
         return;
     };
     // MAR-154: the allowance refills by the clock, so a test of "the third is refused" holds only
-    // while the three arrive within one refill. Sent one after another, a loaded machine (a whole
-    // workspace run) took over 30 s for three tells, past the 2/60 allowance's 30 s refill, and the
-    // third went through. Now the refill is the longest an allowance can have (2/1: one send back
-    // per 60 s), and the three tells start together, so what has to fit in it is the spread of
-    // their arrivals, not the sum of three process start-ups. Which one is refused isn't fixed.
+    // while the three arrive within one refill. An allowance is <burst>/<per minute>, refilling one
+    // send every 60/per_minute seconds (`rate::Allowance::refill`): the old 2/60 gave one back
+    // every second, so it held only while three `tell` processes, one after another, started and
+    // sent inside about a second, which a loaded machine (a whole workspace run) doesn't do. Now
+    // the refill is the longest an allowance can have (2/1: one send back per 60 s), and the three
+    // tells start together, so what has to fit in it is the spread of their arrivals, not the sum
+    // of three process start-ups. Which one is refused isn't fixed.
     let rig = Rig::start_with(
         &["--tls"],
         &[
