@@ -911,9 +911,20 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   heartbeats through `SetSessionLastActivityAt` (re-registering if its row is gone) instead of
   re-SETting the whole row every 5 s, and leaves through `LeaveSession`, each falling back to the raw
   event it sent before on a daemon without the command. Raw Session events aren't refused yet.
-- [ ] **Then refuse raw `Session` events from clients.** Only once the console and plugins have moved,
-  and not for an older shim: its raw SET is only a fallback for a daemon without `RegisterSession`, so
-  it never reaches this one.
+- [x] **MAR-147: Under auth, a client's raw `Session` SET or DEL is refused.** Once the console
+  (MAR-143) and plugins (MAR-142) moved to the commands, `SessionBinding` refuses every raw Session
+  event under auth, the holder's own row included: `RegisterSession`, the `SetSession*` setters and
+  `LeaveSession` are the only way a client writes a row, each under the Session write lock. myko's
+  `AuthError` is a fixed enum and a refused event gets no reply, so the journal says which command to
+  use, one line per principal a minute. Plain mode can't refuse (no authorizer) and is unchanged. What
+  this breaks: v0.60.2's plugins and a console bundle from before MAR-143, under auth only. v0.60.2's
+  shim has no daemon token, so a paired daemon refuses it at admission already. Unit tests for each
+  refused path and each command; e2e tests that plain mode still writes and `LeaveSession` works
+  under auth.
+- [ ] **Under auth, a holder's own myko `DeleteSession` never answers.** Found writing MAR-147's tests,
+  and on main before it: in `tests/session_binding.rs`'s harness, an allowed `DeleteSession` gets no
+  reply in 10 s and leaves the row; in plain mode it answers and deletes. `launch first_task` sends
+  one. Cause not found yet.
 - [ ] **Keep accepting the shim's `DeleteSession` until v0.60.2 is gone.** It sends one on exit and on
   id drift; refusing it would leave its row (or an old-id ghost) until the grace. A shim from MAR-143
   on leaves through `LeaveSession` and sends `DeleteSession` only to an older daemon.
