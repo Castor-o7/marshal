@@ -911,9 +911,21 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   heartbeats through `SetSessionLastActivityAt` (re-registering if its row is gone) instead of
   re-SETting the whole row every 5 s, and leaves through `LeaveSession`, each falling back to the raw
   event it sent before on a daemon without the command. Raw Session events aren't refused yet.
-- [ ] **Then refuse raw `Session` events from clients.** Only once the console and plugins have moved,
-  and not for an older shim: its raw SET is only a fallback for a daemon without `RegisterSession`, so
-  it never reaches this one.
+- [x] **MAR-147: Under auth, a client's raw `Session` SET or DEL is refused.** Once the console
+  (MAR-143) and plugins (MAR-142) moved to the commands, `SessionBinding` refuses every raw Session
+  event under auth, the holder's own row included: `RegisterSession`, the `SetSession*` setters and
+  `LeaveSession` are the only way a client writes a row, each under the Session write lock. myko's
+  `AuthError` is a fixed enum and a refused event gets no reply, so the journal says which command to
+  use, one line per principal a minute. Plain mode can't refuse (no authorizer) and is unchanged. What
+  this breaks: v0.60.2's plugins and a console bundle from before MAR-143, under auth only. v0.60.2's
+  shim has no daemon token, so a paired daemon refuses it at admission already. Unit tests for each
+  refused path and each command; e2e tests that plain mode still writes and `LeaveSession` works
+  under auth.
+- [ ] **Under auth, a holder's own myko `DeleteSession` never answers.** Found writing MAR-147's tests,
+  and on main before it: in `tests/session_binding.rs`'s harness, an allowed `DeleteSession` gets no
+  reply in 10 s and leaves the row; in plain mode it answers and deletes. `launch first_task` sends
+  one. The cause and fix are MAR-152 (soaring-oasis): myko authorizes a command twice, and MAR-141's
+  check released the ids on the first pass, so the second refused and myko returned silently.
 - [ ] **Keep accepting the shim's `DeleteSession` until v0.60.2 is gone.** It sends one on exit and on
   id drift; refusing it would leave its row (or an old-id ghost) until the grace. A shim from MAR-143
   on leaves through `LeaveSession` and sends `DeleteSession` only to an older daemon.
@@ -955,6 +967,16 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   machine, IPv6 with the v6 peer in the journal, a Postgres-backed restart keeping pairings, sessions and mail),
   that the restart run showed MAR-83's gap happening, and what's still not run (macOS, Windows TLS and pairing,
   a real Claude Code, on Murph with a real paired machine).
+- [ ] **MAR-148: The inbox reads oldest first, in send order.** From rugged-gull's 0xF finding M4: a burst of 25 came
+  back newest first and shuffled within a millisecond, the oldest five last. Josh meant "the inbox acted as a queue"
+  under Muster. Done when:
+  - an unread read (`ReadMessages { unread: true }`, the hook inbox, the plugins' pulls) is oldest first by
+    `(sent_at, id)`, and its `limit` keeps the oldest; other reads stay newest first, with the same tie-break;
+  - the hook inbox drops leased and offered (MAR-82) mail before taking its 20, so old offers can't hide newer mail;
+  - its `remaining` counts what's still waiting.
+
+  Tested by `hook_inbox_order`: a 25-message burst reads 1–20 then 21–25, twenty standing offers don't hide 21–25,
+  and a history read stays newest first. All three fail on the old code.
 - [ ] **MAR-150: Session.agent_pid, the agent's own pid beside the shim's.** From the 0xF triage (D18; chipper-chipmunk
   finding 7): `pid` is the shim's, a leaf, so a consumer measuring the agent's effort read the wrong process. Done when:
   the shim declares its parent's pid as `agent_pid` when it registers; both rosters show it, "unknown" for a shim from

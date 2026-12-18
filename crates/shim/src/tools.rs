@@ -870,7 +870,7 @@ pub fn resources_def(is_codex: bool) -> Vec<ResourceDef> {
         ResourceDef {
             uri: "marshal://messages".into(),
             name: "messages".into(),
-            description: format!("Message history. Query params: room=ID, from=SID, to_session=SID, inbox=true, sent=true, unread=true, since=MILLIS, limit=N. Default returns the 50 most recent messages visible to you (sent, direct-recipient, or via room membership).{codex_as}"),
+            description: format!("Message history. Query params: room=ID, from=SID, to_session=SID, inbox=true, sent=true, unread=true, since=MILLIS, limit=N. Default returns the 50 most recent messages visible to you (sent, direct-recipient, or via room membership), newest first. With unread=true it reads your unread mail as a queue: oldest first, in the order it was sent, and limit keeps the oldest.{codex_as}"),
             mime_type: "application/json".into(),
         },
     ]
