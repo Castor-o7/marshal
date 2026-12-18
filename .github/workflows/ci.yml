@@ -47,8 +47,14 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+      # MAR-146: the web UI is a wasm bundle, built only by upstream's release
+      # job, which never runs on this fork. MAR-85 broke it on 2026-11-09 and
+      # nothing said so for five weeks. Build it for its real target here.
+      - name: Build the web UI for wasm
+        run: cargo check -p marshal-ui --target wasm32-unknown-unknown
       - run: cargo install cargo-flux
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
