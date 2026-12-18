@@ -566,6 +566,7 @@ impl<A: Authorizer> SessionBinding<A> {
             // MAR-147: a row is written only through the commands, which take
             // the Session write lock, attest a paired machine's host (MAR-85)
             // and keep the fields the daemon writes.
+            self.tally(who, marshal_entities::REFUSED_RAW_SESSION_WRITE);
             if let Some(line) = raw_refusal_line(who, change, field("id"), Instant::now()) {
                 log::warn!("{line}");
             }
@@ -599,6 +600,17 @@ impl<A: Authorizer> SessionBinding<A> {
         }
     }
 
+    /// Count a refusal for the roster (MAR-160).
+    fn tally(&self, who: Option<&str>, kind: &'static str) {
+        let shown = shown_principal(who, self.local.as_deref());
+        tally_refusal(
+            &REFUSAL_TALLY,
+            shown,
+            kind,
+            chrono::Utc::now().timestamp_millis(),
+        );
+    }
+
     /// [`Table::must_own`], and a refusal in the journal (MAR-155).
     fn must_own_logged(
         &self,
@@ -608,6 +620,7 @@ impl<A: Authorizer> SessionBinding<A> {
     ) -> Result<(), AuthError> {
         self.table.must_own(who, session).inspect_err(|_| {
             let held = self.table.owner_of(session).is_some();
+            self.tally(who, marshal_entities::REFUSED_NOT_HELD);
             if let Some(line) = not_held_line(who, what, session, held, Instant::now()) {
                 warn(line);
             }
@@ -628,6 +641,7 @@ impl<A: Authorizer> SessionBinding<A> {
             .may_delete(who, session, now_ms)
             .inspect_err(|_| {
                 let held = self.table.owner_of(session).is_some();
+                self.tally(who, marshal_entities::REFUSED_NOT_HELD);
                 if let Some(line) = not_held_line(who, what, session, held, Instant::now()) {
                     warn(line);
                 }
@@ -643,6 +657,9 @@ impl<A: Authorizer> SessionBinding<A> {
                 .table
                 .owner_of(session)
                 .is_some_and(|owner| Some(owner.as_str()) != who);
+            if held_by_another || who.is_none() {
+                self.tally(who, marshal_entities::REFUSED_NOT_HELD);
+            }
             if (held_by_another || who.is_none())
                 && let Some(line) = not_held_line(who, what, session, true, Instant::now())
             {
@@ -778,12 +795,154 @@ fn raw_refusal_line(
     ))
 }
 
+/// How long a refusal counts on the roster (MAR-160).
+pub const REFUSAL_HOUR_MS: i64 = 60 * 60 * 1000;
+
+/// How often one row is rewritten while refusals keep coming.
+const REFUSAL_WRITE_EVERY_MS: i64 = 60 * 1000;
+
+/// At most this many principal and kind pairs, as the journal's limiter.
+const REFUSAL_ROWS: usize = 1024;
+
+/// The longest principal name shown; past it, the name is cut.
+const SHOWN_MAX: usize = 64;
+
+#[derive(Clone, Copy)]
+struct Tallied {
+    since: i64,
+    last_at: i64,
+    count: u64,
+    written_at: Option<i64>,
+    dirty: bool,
+}
+
+type Tally = Mutex<HashMap<(String, &'static str), Tallied>>;
+
+/// Per (shown principal, kind): this hour's refusals (MAR-160).
+static REFUSAL_TALLY: LazyLock<Tally> = LazyLock::new(Default::default);
+
+/// The daemon's own name for a caller, for the roster: never anything the
+/// caller sent. `unpaired` for no principal, `this host` for the local
+/// principal, a paired machine's pairing name, else issuer/subject; cut to
+/// [`SHOWN_MAX`] characters with control characters dropped.
+fn shown_principal(who: Option<&str>, local: Option<&str>) -> String {
+    let Some(key) = who else {
+        return "unpaired".to_owned();
+    };
+    if local == Some(key) || key.ends_with(&format!("\u{0}{}", crate::pairing::LOCAL_NAME)) {
+        return "this host".to_owned();
+    }
+    let name = paired_machine(key).map_or_else(|| who_is(key), str::to_owned);
+    let mut shown: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SHOWN_MAX)
+        .collect();
+    if name.chars().count() > SHOWN_MAX {
+        shown.push('…');
+    }
+    shown
+}
+
+fn tally_lock(tally: &Tally) -> MutexGuard<'_, HashMap<(String, &'static str), Tallied>> {
+    tally.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// This hour's count of `kind` for `shown`, if any (MAR-160; for tests).
+#[must_use]
+pub fn tallied(shown: &str, kind: &str) -> Option<u64> {
+    tally_lock(&REFUSAL_TALLY)
+        .iter()
+        .find(|((s, k), _)| s == shown && *k == kind)
+        .map(|(_, t)| t.count)
+}
+
+/// Count one refusal of `kind` for `shown`. Bounded: past [`REFUSAL_ROWS`]
+/// pairs, pairs quiet for an hour go first, and a new one that still doesn't
+/// fit isn't counted (the journal still says it).
+fn tally_refusal(into: &Tally, shown: String, kind: &'static str, now_ms: i64) {
+    let mut tally = tally_lock(into);
+    if let Some(t) = tally.get_mut(&(shown.clone(), kind)) {
+        if now_ms - t.since > REFUSAL_HOUR_MS {
+            t.since = now_ms;
+            t.count = 0;
+        }
+        t.count += 1;
+        t.last_at = now_ms;
+        t.dirty = true;
+        return;
+    }
+    if tally.len() >= REFUSAL_ROWS {
+        tally.retain(|_, t| now_ms - t.last_at <= REFUSAL_HOUR_MS);
+        if tally.len() >= REFUSAL_ROWS {
+            return;
+        }
+    }
+    tally.insert(
+        (shown, kind),
+        Tallied {
+            since: now_ms,
+            last_at: now_ms,
+            count: 1,
+            written_at: None,
+            dirty: true,
+        },
+    );
+}
+
+/// The row id for a principal's refusals of one kind.
+#[must_use]
+pub fn refusal_id(shown: &str, kind: &str) -> String {
+    format!("{kind}:{shown}")
+}
+
+/// What the sweep should write now (MAR-160): rows changed since they were
+/// last written, each at most once a [`REFUSAL_WRITE_EVERY_MS`], and the ids
+/// of pairs quiet for an hour, which leave the tally and the store.
+#[must_use]
+pub fn refusals_due(now_ms: i64) -> (Vec<marshal_entities::Refusal>, Vec<String>) {
+    due_from(&REFUSAL_TALLY, now_ms)
+}
+
+fn due_from(from: &Tally, now_ms: i64) -> (Vec<marshal_entities::Refusal>, Vec<String>) {
+    let mut tally = tally_lock(from);
+    let mut gone = Vec::new();
+    tally.retain(|(shown, kind), t| {
+        let keep = now_ms - t.last_at <= REFUSAL_HOUR_MS;
+        if !keep {
+            gone.push(refusal_id(shown, kind));
+        }
+        keep
+    });
+    let mut due = Vec::new();
+    for ((shown, kind), t) in tally.iter_mut() {
+        if t.dirty
+            && t.written_at
+                .is_none_or(|at| now_ms - at >= REFUSAL_WRITE_EVERY_MS)
+        {
+            t.dirty = false;
+            t.written_at = Some(now_ms);
+            due.push(marshal_entities::Refusal {
+                id: marshal_entities::RefusalId(Arc::from(refusal_id(shown, kind))),
+                principal: shown.clone(),
+                kind: (*kind).to_owned(),
+                advice: marshal_entities::refusal_advice(kind).to_owned(),
+                count: t.count,
+                since: t.since,
+                last_at: t.last_at,
+            });
+        }
+    }
+    (due, gone)
+}
+
 /// The daemon's entities that no client may write: the nickname sagas and
 /// succession keep them.
 fn daemon_owned(entity_type: &str) -> bool {
     entity_type == SessionIdentity::ENTITY_NAME_STATIC
         || entity_type == SessionNickname::ENTITY_NAME_STATIC
         || entity_type == Succession::ENTITY_NAME_STATIC
+        || entity_type == marshal_entities::Refusal::ENTITY_NAME_STATIC
 }
 
 /// The machine behind a principal key, when it's a paired machine's: the
@@ -1609,6 +1768,145 @@ mod tests {
             crate::conn_log::tests::lines_with("mar155-erin").is_empty(),
             "the holder's delete logs nothing on either pass"
         );
+    }
+
+    #[test]
+    fn the_roster_names_a_principal_only_by_the_daemons_own_name() {
+        // MAR-160, condition 1: nothing the caller chose, unbounded.
+        let pairing = |m: &str| format!("{}\u{0}{m}", crate::pairing::ISSUER);
+        let local = pairing(crate::pairing::LOCAL_NAME);
+        assert_eq!(shown_principal(None, Some(&local)), "unpaired");
+        assert_eq!(shown_principal(Some(&local), Some(&local)), "this host");
+        assert_eq!(shown_principal(Some(&local), None), "this host");
+        assert_eq!(
+            shown_principal(Some(&pairing("laptop")), Some(&local)),
+            "laptop"
+        );
+        assert_eq!(shown_principal(Some("test\u{0}alice"), None), "test/alice");
+        let long = pairing(&format!("{}\u{7}{}", "x".repeat(60), "y".repeat(60)));
+        let shown = shown_principal(Some(&long), None);
+        assert_eq!(shown.chars().count(), SHOWN_MAX + 1, "{shown}");
+        assert!(shown.ends_with('…') && !shown.contains('\u{7}'), "{shown}");
+    }
+
+    #[test]
+    fn a_refusal_tally_is_written_at_most_once_a_minute_and_goes_after_an_hour() {
+        // MAR-160, condition 2, on a map of this test's own.
+        let tally = Tally::default();
+        let raw = marshal_entities::REFUSED_RAW_SESSION_WRITE;
+        let held = marshal_entities::REFUSED_NOT_HELD;
+        tally_refusal(&tally, "laptop".into(), raw, 1_000);
+        tally_refusal(&tally, "laptop".into(), raw, 2_000);
+        tally_refusal(&tally, "unpaired".into(), held, 3_000);
+        let (due, gone) = due_from(&tally, 4_000);
+        assert!(gone.is_empty());
+        assert_eq!(due.len(), 2);
+        let laptop = due.iter().find(|r| r.principal == "laptop").unwrap();
+        assert_eq!(laptop.id.0.as_ref(), "raw-session-write:laptop");
+        assert_eq!(
+            (laptop.count, laptop.since, laptop.last_at),
+            (2, 1_000, 2_000)
+        );
+        assert!(
+            laptop.advice.contains("RegisterSession"),
+            "{}",
+            laptop.advice
+        );
+        // More within the minute: counted, not written until it's up.
+        tally_refusal(&tally, "laptop".into(), raw, 30_000);
+        assert!(due_from(&tally, 40_000).0.is_empty());
+        let (due, _) = due_from(&tally, 64_000);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].count, 3);
+        // Nothing new: nothing written.
+        assert!(due_from(&tally, 200_000).0.is_empty());
+        // A new hour restarts the count; an hour quiet, and the row goes.
+        tally_refusal(&tally, "laptop".into(), raw, 2_000 + REFUSAL_HOUR_MS);
+        let (due, gone) = due_from(&tally, 3_000 + REFUSAL_HOUR_MS + 1);
+        assert_eq!(due[0].count, 1);
+        assert_eq!(gone, vec!["not-held:unpaired".to_string()]);
+        let (_, gone) = due_from(&tally, 3_000 + 2 * REFUSAL_HOUR_MS);
+        assert_eq!(gone, vec!["raw-session-write:laptop".to_string()]);
+    }
+
+    #[test]
+    fn the_refusal_tally_is_bounded() {
+        let tally = Tally::default();
+        let raw = marshal_entities::REFUSED_RAW_SESSION_WRITE;
+        for n in 0..REFUSAL_ROWS {
+            tally_refusal(&tally, format!("p{n}"), raw, 1_000);
+        }
+        tally_refusal(&tally, "one-too-many".into(), raw, 2_000);
+        assert_eq!(tally_lock(&tally).len(), REFUSAL_ROWS);
+        assert!(!tally_lock(&tally).contains_key(&("one-too-many".to_string(), raw)));
+        // An hour on, the quiet ones make room.
+        tally_refusal(&tally, "later".into(), raw, 2_000 + REFUSAL_HOUR_MS);
+        assert_eq!(tally_lock(&tally).len(), 1);
+    }
+
+    #[test]
+    fn each_kind_of_refusal_is_tallied_and_no_client_writes_the_rows() {
+        // MAR-160, condition 3: MAR-147's raw writes and MAR-155's not-held
+        // writes, as separate kinds; and condition 2, daemon-owned.
+        let binding = SessionBinding::new(AllowAll, None);
+        let owner = identity("mar160-owner");
+        let raw_writer = identity("mar160-raw");
+        let reacher = identity("mar160-reacher");
+        assert!(
+            binding
+                .authorize(&owner, command("RegisterSession", &register("s160")))
+                .is_ok()
+        );
+        let row = json!({ "id": "s160" });
+        let raw = marshal_entities::REFUSED_RAW_SESSION_WRITE;
+        let held = marshal_entities::REFUSED_NOT_HELD;
+        for change in [EventChange::Set, EventChange::Delete] {
+            assert!(
+                binding
+                    .authorize(
+                        &raw_writer,
+                        event(Session::ENTITY_NAME_STATIC, change, &row)
+                    )
+                    .is_err()
+            );
+        }
+        assert_eq!(tallied("test/mar160-raw", raw), Some(2));
+        assert_eq!(tallied("test/mar160-raw", held), None);
+        for operation in ["SetSessionActivity", "LeaveSession", "DeleteSession"] {
+            assert!(
+                binding
+                    .authorize(&reacher, command(operation, &row))
+                    .is_err(),
+                "{operation}"
+            );
+        }
+        assert!(
+            binding
+                .authorize(&reacher, command("RegisterSession", &register("s160")))
+                .is_err()
+        );
+        assert_eq!(tallied("test/mar160-reacher", held), Some(4));
+        assert_eq!(
+            tallied("test/mar160-owner", held),
+            None,
+            "the holder's own writes count nothing"
+        );
+        let forged = json!({ "id": "not-held:someone", "principal": "x", "kind": "x",
+            "advice": "x", "count": 0, "since": 0, "lastAt": 0 });
+        for change in [EventChange::Set, EventChange::Delete] {
+            assert_eq!(
+                binding.authorize(
+                    &owner,
+                    event(
+                        marshal_entities::Refusal::ENTITY_NAME_STATIC,
+                        change,
+                        &forged
+                    )
+                ),
+                Err(AuthError::Forbidden),
+                "{change:?}"
+            );
+        }
     }
 
     #[test]

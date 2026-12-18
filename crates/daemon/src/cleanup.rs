@@ -254,6 +254,8 @@ async fn run_sweeper(ctx: MykoServerContext) {
         sweep_memberships(&ctx);
         sweep_rooms(&ctx);
         sweep_wake_watchers(&ctx);
+        // MAR-160: what the binding refused this hour, for the roster.
+        sweep_refusals(&ctx, Utc::now().timestamp_millis());
         // MAR-112: which session each open connection to myko's port carries.
         crate::conn_log::sweep(&ctx);
         // Prune old messages on the first tick (boot cleanup) and every
@@ -389,6 +391,38 @@ fn sweep_wake_watchers(ctx: &MykoServerContext) {
             && let Err(e) = ctx.del_by_id(WakeWatcher::ENTITY_NAME_STATIC, &id)
         {
             log::warn!("[cleanup] removing wake watcher {id} failed: {e}");
+        }
+    }
+}
+
+/// Write the binding's refusal tally as `Refusal` rows (MAR-160): the ones
+/// due, and remove those quiet for an hour, including rows a restart left
+/// with no tally behind them. Plain mode refuses nothing, so writes nothing.
+pub fn sweep_refusals(ctx: &MykoServerContext, now_ms: i64) {
+    use marshal_entities::Refusal;
+    use myko::prelude::EventPublishing as _;
+    let (due, gone) = crate::auth::session_binding::refusals_due(now_ms);
+    if !due.is_empty() {
+        let internal = crate::succession::internal_ctx(ctx);
+        for row in &due {
+            if let Err(e) = internal.emit_set(row) {
+                log::warn!("[cleanup] writing refusal row {} failed: {e:?}", row.id.0);
+            }
+        }
+    }
+    let mut stale: HashSet<Arc<str>> = gone.into_iter().map(Arc::from).collect();
+    if let Some(rows) = ctx.registry.get(Refusal::ENTITY_NAME_STATIC) {
+        for (id, item) in rows.entries().materialize().get() {
+            if downcast_item::<Refusal>(&item)
+                .is_some_and(|r| now_ms - r.last_at > crate::auth::session_binding::REFUSAL_HOUR_MS)
+            {
+                stale.insert(id);
+            }
+        }
+    }
+    for id in stale {
+        if let Err(e) = ctx.del_by_id(Refusal::ENTITY_NAME_STATIC, &id) {
+            log::debug!("[cleanup] removing refusal row {id}: {e}");
         }
     }
 }

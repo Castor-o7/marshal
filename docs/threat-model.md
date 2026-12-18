@@ -223,7 +223,13 @@ Honest, and each with where it closes.
   doesn't hold (a setter, a leave or delete, `asSession`, a register of another's id, or a
   `Message`, `MessageRead`, `RoomMember` or `WakeWatcher` naming it) is a journal line saying who
   tried, what and on which session, without naming the holder: one per principal a minute, the next
-  counting those left out (MAR-155).
+  counting those left out (MAR-155). Both kinds also reach the roster (MAR-160): a daemon-owned
+  `Refusal` row per principal and kind, with this hour's count and fixed advice, which
+  `marshal-shim roster` lists as `refused_last_hour` and the TUI notes in its header, so an old
+  client that doesn't appear says why where its operator looks. A row names the principal only as
+  the daemon does (a pairing name, `this host`, or `unpaired` for a caller with none), never by
+  anything the caller sent, and carries no session id. At most 1024 rows, each gone an hour after its
+  last refusal; a restart may forget them. Plain mode refuses nothing, so it has none.
 - **Run, and not yet run, outside loopback tests.** Run on scratch (12-18): pairing, hooks through
   the front, wakes, a daemon restart and a revoke between two network namespaces joined by a veth
   pair. That covers a paired machine over a real non-loopback link, an IPv6-only link (the
