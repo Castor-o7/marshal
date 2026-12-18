@@ -981,6 +981,16 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   finding 7): `pid` is the shim's, a leaf, so a consumer measuring the agent's effort read the wrong process. Done when:
   the shim declares its parent's pid as `agent_pid` when it registers; both rosters show it, "unknown" for a shim from
   before this or a hook-only session; a setter leaves it alone; an old shim's re-registration clears it.
+- [ ] **MAR-153: `project` and `git_branch` follow the agent's live cwd; a session leaves its old project room.** From
+  the 0xF triage (D18; chipper-chipmunk finding 8): `project` and the `project:` rooms came from the launch directory and
+  `git_branch` was found once, so a session started in `~` read `project: joshd` and no branch while working in a
+  repository. And `auto_rooms` joined `project:<basename>` without ever leaving the old one (soaring-oasis's trace: one
+  session in 11 project rooms, one per worktree), so an old room's broadcasts still reached it. Done when: the shim
+  follows its row's `cwd` (which the hooks keep live), resolves the repository's toplevel when it moves (a worktree's own,
+  from any subdirectory), and pushes `project` (a new `SetSessionProject`, under the Session lock) and `git_branch` (from
+  the HEAD file, each tick, no `git` spawned); the HEAD watcher reads where the agent is now; a session leaves `project:`
+  rooms other than its current project's, and all of them outside a repository; and the membership sweep takes live
+  sessions out of such rooms they joined before.
 - [ ] **MAR-154: pairing_e2e's flood test doesn't depend on how fast a loaded machine sends three tells.** Red on
   local/check and on main under a full workspace run (jade-blenny hit it too). An allowance is `<burst>/<per
   minute>`, refilling one send every 60/per_minute seconds, so the old `2/60` gave one back every second: the test

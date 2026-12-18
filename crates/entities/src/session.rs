@@ -224,9 +224,10 @@ pub struct Session {
     /// Working directory the client launched from.
     pub cwd: String,
 
-    /// Git branch in `cwd`, if it's a repo. Pushed by the shim's HEAD watcher
-    /// on checkout/switch (event-driven, not sampled at startup) so peers see
-    /// branch changes mid-session, matching the operator's own statusline.
+    /// Git branch in `cwd`, if it's a repo. Pushed by the shim on a
+    /// checkout/switch, and when the agent's live `cwd` moves to another
+    /// repository or worktree (MAR-153), so peers see where it is working
+    /// now, matching the operator's own statusline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,
 
@@ -336,10 +337,13 @@ pub struct Session {
     pub host: Option<HostInfo>,
 
     /// Project basename — the basename of the git repo root containing
-    /// this session's `cwd`. Resolved by the shim at startup (the
-    /// daemon can't run `git` against a remote shim's filesystem).
-    /// Anchors the auto-room `project:<basename>`. `None` when `cwd`
-    /// isn't inside a git repo.
+    /// this session's `cwd`. Resolved by the shim (the daemon can't run
+    /// `git` against a remote shim's filesystem): at startup, and again
+    /// whenever the agent's live `cwd` (which its hooks report) moves
+    /// (MAR-153), so it names where the agent is working, not where it
+    /// started. Anchors the auto-room `project:<basename>`; a session
+    /// leaves its old one when this changes. `None` when `cwd` isn't
+    /// inside a git repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 
@@ -598,6 +602,7 @@ macro_rules! session_setters {
 
 session_setters! {
     SetSessionGitBranch { git_branch: Option<Arc<str>> } => |v| v.as_ref().map(|s| s.to_string());
+    SetSessionProject { project: Option<Arc<str>> } => |v| v.as_ref().map(|s| s.to_string());
     SetSessionSessionName { session_name: Option<Arc<str>> } => |v| v.as_ref().map(|s| s.to_string());
     SetSessionActivity { activity: Option<Arc<str>> } => |v| v.as_ref().map(|s| s.to_string());
     SetSessionActivityAt { activity_at: Option<i64> } => |v| v;

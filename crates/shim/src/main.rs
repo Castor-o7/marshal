@@ -707,11 +707,17 @@ async fn serve() -> Result<()> {
     // roster view current too. The debouncer is leaked to live for the process
     // lifetime; the callback reads the live session id (so it follows an id
     // reconcile) and only pushes when the branch actually changed.
-    if let Some(head_dir) = resolve_git_head_dir(&cwd) {
+    //
+    // MAR-153: the agent's live cwd (its hooks report it on the row) can leave
+    // the launch directory, so the watcher reads the branch where the agent is
+    // now (`followed`), not where it started; the publisher loop below follows
+    // the moves.
+    let followed = Arc::new(Mutex::new(cwd.clone()));
+    if let Some(head_dir) = repo_toplevel(&cwd).and_then(|top| resolve_git_head_dir(&top)) {
         use notify_debouncer_mini::{DebounceEventResult, new_debouncer, notify::RecursiveMode};
         let client_for_watch = Arc::clone(&client);
         let session_for_watch = Arc::clone(&session);
-        let cwd_for_watch = cwd.clone();
+        let followed_for_watch = Arc::clone(&followed);
         let mut last_branch = git_branch.clone(); // startup value is already SET
         match new_debouncer(
             std::time::Duration::from_millis(200),
@@ -721,6 +727,7 @@ async fn serve() -> Result<()> {
                 if !touched_head {
                     return;
                 }
+                let cwd_for_watch = followed_for_watch.lock().unwrap().clone();
                 let current = detect_git_branch(&cwd_for_watch);
                 if current == last_branch {
                     return;
@@ -803,6 +810,7 @@ async fn serve() -> Result<()> {
     // The live roster we already subscribe to — ground truth for whether our own
     // registration actually landed (see the self-check in the publisher loop).
     let host_for_publish = Arc::clone(&host);
+    let followed_for_publish = Arc::clone(&followed);
     // The parent `claude` pid is stable for this shim's lifetime; we poll its
     // live per-PID manifest to detect canonical-id drift (compact/clear).
     // Codex has no per-PID session manifest, and its SessionStart hook
@@ -878,6 +886,12 @@ async fn serve() -> Result<()> {
             session_for_publish.lock().unwrap().waiter_unreachable_since;
         // Consecutive ticks our own session was absent from the roster.
         let mut missing_from_roster: u32 = 0;
+        // MAR-153: the HEAD file of the repository the agent is in now, found
+        // when its cwd last moved, read each tick for the branch.
+        let mut followed_head: Option<std::path::PathBuf> = {
+            let start = followed_for_publish.lock().unwrap().clone();
+            repo_toplevel(&start).and_then(|top| resolve_git_head_dir(&top))
+        };
         loop {
             // Wake on the 5s backstop tick OR the instant the manifest changes
             // (turn-state flip / rename), whichever comes first.
@@ -978,6 +992,74 @@ async fn serve() -> Result<()> {
             // Target the CURRENT id (it may have just been reconciled above) so
             // liveness setters never write to a stale/dead session row.
             let session_id_for_publish = session_for_publish.lock().unwrap().id.clone();
+
+            // MAR-153: follow the agent's live cwd. Its hooks write `cwd` on the
+            // row as the agent moves; the shim, on the same machine, resolves
+            // which repository that is (the daemon can't, for a remote shim)
+            // and keeps `project` and `git_branch` with it, so the roster and
+            // the `project:` rooms say where the agent is working now.
+            let row_cwd = host_for_publish
+                .sessions_cell
+                .get()
+                .iter()
+                .find(|s| s.id == session_id_for_publish)
+                .map(|s| s.cwd.clone())
+                .filter(|c| !c.is_empty());
+            let mut moved_project: Option<Option<String>> = None;
+            if let Some(row_cwd) = row_cwd {
+                let previous = followed_for_publish.lock().unwrap().clone();
+                // Only a directory that exists here: the shim can't resolve one
+                // that doesn't (a hook's fixture path, a directory since
+                // removed), and "not a repository" would wrongly drop the
+                // project and its room. Looked at again each tick, a stat.
+                if row_cwd != previous && std::path::Path::new(&row_cwd).is_dir() {
+                    let at = row_cwd.clone();
+                    let top = tokio::task::spawn_blocking(move || repo_toplevel(&at))
+                        .await
+                        .unwrap_or(None);
+                    followed_head = top.as_deref().and_then(resolve_git_head_dir);
+                    *followed_for_publish.lock().unwrap() = row_cwd.clone();
+                    let project = top.as_deref().and_then(project_of_toplevel);
+                    log::info!("[marshal-shim] the agent moved to {row_cwd} (project {project:?})");
+                    if let Ok(mut s) = session_for_publish.lock() {
+                        // A re-registration carries the place the agent is now.
+                        s.cwd = row_cwd;
+                    }
+                    moved_project = Some(project);
+                }
+            }
+            let place = {
+                let s = session_for_publish.lock().unwrap();
+                (s.project.clone(), s.git_branch.clone())
+            };
+            let changes = place_changes(
+                &place,
+                moved_project,
+                followed_head.as_deref().map(head_branch),
+            );
+            if let Some(project) = changes.project {
+                let _ = client_for_publish.send_command::<marshal_entities::SetSessionProject, ()>(
+                    &marshal_entities::SetSessionProject {
+                        id: session_id_for_publish.clone(),
+                        project: project.as_deref().map(Arc::<str>::from),
+                    },
+                );
+                if let Ok(mut s) = session_for_publish.lock() {
+                    s.project = project;
+                }
+            }
+            if let Some(branch) = changes.git_branch {
+                let _ = client_for_publish
+                    .send_command::<marshal_entities::SetSessionGitBranch, ()>(
+                        &marshal_entities::SetSessionGitBranch {
+                            id: session_id_for_publish.clone(),
+                            git_branch: branch.as_deref().map(Arc::<str>::from),
+                        },
+                    );
+                if let Ok(mut s) = session_for_publish.lock() {
+                    s.git_branch = branch;
+                }
+            }
 
             // Follow mid-session manifest changes (same file the drift check
             // above reads): the `/rename` name and the live busy/idle activity.
@@ -1662,6 +1744,69 @@ fn resolve_git_head_dir(cwd: &str) -> Option<std::path::PathBuf> {
     })
 }
 
+/// The root of the git working tree containing `cwd` (a worktree's own root
+/// for a linked worktree), or `None` outside one. MAR-153: resolved from
+/// wherever the agent is, which may be a subdirectory, so the HEAD file is
+/// found from the root rather than from `cwd` itself.
+fn repo_toplevel(cwd: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let top = String::from_utf8(out.stdout).ok()?;
+    let top = top.trim();
+    (!top.is_empty()).then(|| top.to_string())
+}
+
+/// A project's name from its working tree's root: the root's basename.
+fn project_of_toplevel(toplevel: &str) -> Option<String> {
+    std::path::Path::new(toplevel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// The branch a HEAD file names, read without spawning `git` (MAR-153: the
+/// publisher reads it each tick). `None` for a detached HEAD or an unreadable
+/// file, as `git rev-parse --abbrev-ref HEAD` gives "HEAD" then.
+fn head_branch(head_dir: &std::path::Path) -> Option<String> {
+    let head = std::fs::read_to_string(head_dir.join("HEAD")).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+}
+
+/// What the publisher pushes when the agent's place changes (MAR-153): each
+/// field only when it differs from what the row has.
+#[derive(Debug, Default, PartialEq)]
+struct PlaceChanges {
+    project: Option<Option<String>>,
+    git_branch: Option<Option<String>>,
+}
+
+/// `current` is the row's (project, branch); `moved_project` is the project
+/// found when the cwd just moved (`None` when it didn't); `branch_now` is the
+/// branch read from the followed HEAD file, `None` outside a repository.
+fn place_changes(
+    current: &(Option<String>, Option<String>),
+    moved_project: Option<Option<String>>,
+    branch_now: Option<Option<String>>,
+) -> PlaceChanges {
+    let project = moved_project.filter(|p| *p != current.0);
+    let branch_now = branch_now.unwrap_or(None);
+    let git_branch = (branch_now != current.1).then_some(branch_now);
+    PlaceChanges {
+        project,
+        git_branch,
+    }
+}
+
 fn detect_git_branch(cwd: &str) -> Option<String> {
     let out = std::process::Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -1684,21 +1829,7 @@ fn detect_git_branch(cwd: &str) -> Option<String> {
 /// git repo root containing `cwd`. `None` when `cwd` isn't inside a
 /// git repo. Anchors the daemon's `project:<basename>` auto-room.
 fn detect_project_basename(cwd: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let toplevel = String::from_utf8(out.stdout).ok()?;
-    let toplevel = toplevel.trim();
-    std::path::Path::new(toplevel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+    repo_toplevel(cwd).as_deref().and_then(project_of_toplevel)
 }
 
 /// Log a setter the daemon refused or never answered, without holding up the
@@ -1911,8 +2042,9 @@ mod tests {
         );
     }
     use super::{
-        DEFAULT_DAEMON_ADDRESS, ROSTER_MISS_TICKS, default_current_task, detect_git_branch,
-        first_daemon_address, followed_current_task, registered_on_roster, resolve_git_head_dir,
+        DEFAULT_DAEMON_ADDRESS, PlaceChanges, ROSTER_MISS_TICKS, default_current_task,
+        detect_git_branch, first_daemon_address, followed_current_task, head_branch, place_changes,
+        project_of_toplevel, registered_on_roster, repo_toplevel, resolve_git_head_dir,
         roster_miss_step,
     };
     use marshal_entities::{Session, SessionId};
@@ -2100,6 +2232,105 @@ mod tests {
         assert!(!resend);
         let (misses, _) = roster_miss_step(misses, false, true);
         assert_eq!(misses, 0);
+    }
+
+    /// MAR-153: the publisher pushes the project only when the cwd moved to
+    /// another one, and the branch whenever the followed HEAD names another.
+    #[test]
+    fn place_changes_pushes_only_what_differs() {
+        let at = (Some("rally".to_string()), Some("main".to_string()));
+        // Nothing moved, same branch: nothing.
+        assert_eq!(
+            place_changes(&at, None, Some(Some("main".into()))),
+            PlaceChanges::default()
+        );
+        // Moved to another repository on another branch: both.
+        assert_eq!(
+            place_changes(
+                &at,
+                Some(Some("marshal".into())),
+                Some(Some("mar-153/x".into()))
+            ),
+            PlaceChanges {
+                project: Some(Some("marshal".into())),
+                git_branch: Some(Some("mar-153/x".into())),
+            }
+        );
+        // Moved within the same repository: the project stays.
+        assert_eq!(
+            place_changes(&at, Some(Some("rally".into())), Some(Some("main".into()))),
+            PlaceChanges::default()
+        );
+        // Out of any repository: no project, no branch.
+        assert_eq!(
+            place_changes(&at, Some(None), None),
+            PlaceChanges {
+                project: Some(None),
+                git_branch: Some(None),
+            }
+        );
+        // A checkout where it is: the branch alone.
+        assert_eq!(
+            place_changes(&at, None, Some(Some("ral-9".into()))),
+            PlaceChanges {
+                project: None,
+                git_branch: Some(Some("ral-9".into())),
+            }
+        );
+    }
+
+    /// MAR-153: from a subdirectory of a linked worktree, the toplevel is the
+    /// worktree's, its project is the worktree's basename, and its HEAD file
+    /// gives its branch without spawning git; a detached HEAD gives none.
+    #[test]
+    fn a_worktree_subdirectory_resolves_to_its_own_project_and_branch() {
+        let tmp = std::env::temp_dir().join(format!("marshal-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let main = tmp.join("rally");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&["init", "-q", "-b", "main"], &main);
+        git(
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+            &main,
+        );
+        let wt = tmp.join("rally-chipper-x");
+        git(
+            &["worktree", "add", "-q", "-b", "ral-9", wt.to_str().unwrap()],
+            &main,
+        );
+        let sub = wt.join("docs");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let top = repo_toplevel(sub.to_str().unwrap()).expect("inside the worktree");
+        assert_eq!(
+            std::fs::canonicalize(&top).unwrap(),
+            std::fs::canonicalize(&wt).unwrap()
+        );
+        assert_eq!(
+            project_of_toplevel(&top).as_deref(),
+            Some("rally-chipper-x")
+        );
+        let head = resolve_git_head_dir(&top).expect("the worktree's git dir");
+        assert_eq!(head_branch(&head).as_deref(), Some("ral-9"));
+        assert_eq!(
+            head_branch(&resolve_git_head_dir(main.to_str().unwrap()).unwrap()).as_deref(),
+            Some("main")
+        );
+
+        git(&["checkout", "-q", "--detach"], &wt);
+        assert_eq!(head_branch(&head), None);
+        assert_eq!(repo_toplevel(tmp.to_str().unwrap()), None);
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     fn git(args: &[&str], cwd: &std::path::Path) {
