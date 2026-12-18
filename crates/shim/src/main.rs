@@ -1008,7 +1008,11 @@ async fn serve() -> Result<()> {
             let mut moved_project: Option<Option<String>> = None;
             if let Some(row_cwd) = row_cwd {
                 let previous = followed_for_publish.lock().unwrap().clone();
-                if row_cwd != previous {
+                // Only a directory that exists here: the shim can't resolve one
+                // that doesn't (a hook's fixture path, a directory since
+                // removed), and "not a repository" would wrongly drop the
+                // project and its room. Looked at again each tick, a stat.
+                if row_cwd != previous && std::path::Path::new(&row_cwd).is_dir() {
                     let at = row_cwd.clone();
                     let top = tokio::task::spawn_blocking(move || repo_toplevel(&at))
                         .await
