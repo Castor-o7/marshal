@@ -1,6 +1,8 @@
 //! MAR-19 with MAR-9: the sweeper drops an ended session's room memberships,
 //! but keeps its adhoc ones while a later session may still take it over, so
-//! the takeover can move them. In a test binary of its own, because
+//! the takeover can move them. MAR-132: it keeps them for any session reaped
+//! within the last 24 h, identity or not, so one back under its own id is in
+//! its rooms again and reads what was sent while it was gone. In a test binary of its own, because
 //! `succession::observe` replaces the daemon-wide view of the roster.
 
 use std::{collections::HashSet, sync::Arc};
@@ -8,10 +10,11 @@ use std::{collections::HashSet, sync::Arc};
 use daemon::{cleanup::sweep_memberships, nickname_assign::ensure_assigned, succession};
 use hyphae::{Gettable, Materialize};
 use marshal_entities::{
-    AutoSource, HostInfo, Room, RoomId, RoomKind, RoomMember, RoomMemberId, Session, SessionId,
+    AutoSource, BroadcastMessage, HostInfo, ReadMessages, Room, RoomId, RoomKind, RoomMember,
+    RoomMemberId, Session, SessionId,
 };
 use myko::{
-    command::CommandContext,
+    command::{CommandContext, CommandHandler},
     core::item::Eventable,
     entities::client::ClientId,
     server::{MykoServerContext, Persister},
@@ -183,10 +186,82 @@ fn a_reaped_predecessor_keeps_its_adhoc_room_for_a_late_takeover() {
     assert!(member(&ctx, &adhoc, &new), "the successor's stays");
 }
 
-/// A session that opted out of identity can't be taken over, so nothing waits
-/// for a successor: its adhoc membership goes with its row.
+/// A session that opted out of identity can't be taken over, but it can come
+/// back under its own id: a sleeping laptop's session, reaped past its grace.
+/// Its adhoc membership is kept, a broadcast while it's gone doesn't count it,
+/// and once it's back it's in the room and reads what came meanwhile (MAR-132;
+/// before, the membership went with its row).
 #[test]
-fn a_session_no_one_can_take_over_leaves_its_adhoc_rooms_at_once() {
+fn a_session_without_an_identity_keeps_its_adhoc_room_and_reads_what_came_while_it_was_gone() {
+    let ctx = setup();
+    let adhoc = format!("design-{}", Uuid::new_v4());
+    room(&ctx, &adhoc, RoomKind::Adhoc);
+    let away = session(&format!("/work/{}", Uuid::new_v4()), Some("none"), "c-away");
+    let sender = session(
+        &format!("/work/{}", Uuid::new_v4()),
+        Some("none"),
+        "c-sender",
+    );
+    let other = session(
+        &format!("/work/{}", Uuid::new_v4()),
+        Some("none"),
+        "c-other",
+    );
+    for s in [&away, &sender, &other] {
+        start(&ctx, s);
+        join(&ctx, &adhoc, s);
+    }
+
+    reap(&ctx, &away);
+    sweep_memberships(&ctx);
+    assert!(member(&ctx, &adhoc, &away), "kept while it may come back");
+
+    // A broadcast while it's gone counts only the members on the roster.
+    let sent = BroadcastMessage {
+        to_room_id: RoomId(Arc::from(adhoc.as_str())),
+        response_required: false,
+        body: "while you were out".into(),
+        as_session: Some(sender.id.clone()),
+    }
+    .execute(cmd(&ctx))
+    .expect("broadcast");
+    assert_eq!(sent.total, 1, "the ghost isn't a recipient");
+    assert_eq!(
+        sent.delivered
+            .iter()
+            .map(|d| d.session_id.clone())
+            .collect::<Vec<_>>(),
+        vec![other.id.clone()],
+        "only the member on the roster is counted delivered"
+    );
+
+    // Back under its own id: in the room again, with the mail.
+    start(&ctx, &away);
+    sweep_memberships(&ctx);
+    assert!(member(&ctx, &adhoc, &away), "back in its room");
+    let read = ReadMessages {
+        room: Some(RoomId(Arc::from(adhoc.as_str()))),
+        from: None,
+        to_session: None,
+        inbox: false,
+        sent: false,
+        unread: false,
+        since: None,
+        limit: None,
+        as_session: Some(away.id.clone()),
+    }
+    .execute(cmd(&ctx))
+    .expect("read the room");
+    assert!(
+        read.messages.iter().any(|m| m.body == "while you were out"),
+        "it reads the broadcast sent while it was gone"
+    );
+}
+
+/// Past the 24 h the daemon remembers a removal for, nothing keeps the
+/// membership: it goes on the next sweep.
+#[test]
+fn past_the_window_a_reaped_sessions_adhoc_rooms_go() {
     let ctx = setup();
     let adhoc = format!("design-{}", Uuid::new_v4());
     room(&ctx, &adhoc, RoomKind::Adhoc);
@@ -194,7 +269,9 @@ fn a_session_no_one_can_take_over_leaves_its_adhoc_rooms_at_once() {
     start(&ctx, &s);
     join(&ctx, &adhoc, &s);
 
-    reap(&ctx, &s);
+    ctx.del_by_id(Session::ENTITY_NAME_STATIC, s.id.0.as_ref())
+        .expect("session DEL");
+    succession::record_removed(s.id.0.as_ref(), now() - 25 * 60 * 60 * 1000);
     sweep_memberships(&ctx);
     assert!(!member(&ctx, &adhoc, &s));
 }
