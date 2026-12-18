@@ -966,3 +966,7 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   test under auth of `DeleteSession` and `DeleteSessions` (it failed at the timeout before the fix) and a unit
   test of the window and its edges. myko dropping a command silently when its second check refuses is myko's,
   noted rather than changed (no new upstream PRs).
+- [ ] **MAR-150: Session.agent_pid, the agent's own pid beside the shim's.** From the 0xF triage (D18; chipper-chipmunk
+  finding 7): `pid` is the shim's, a leaf, so a consumer measuring the agent's effort read the wrong process. Done when:
+  the shim declares its parent's pid as `agent_pid` when it registers; both rosters show it, "unknown" for a shim from
+  before this or a hook-only session; a setter leaves it alone; an old shim's re-registration clears it.
