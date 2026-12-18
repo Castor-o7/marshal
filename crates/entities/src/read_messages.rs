@@ -52,7 +52,8 @@ pub struct ReadMessages {
     pub sent: bool,
 
     /// Restrict to messages I haven't acked yet (no `MessageRead` row
-    /// for me).
+    /// for me). An unread read is a queue: oldest first, and `limit` keeps
+    /// the oldest (MAR-148). Every other read is newest first.
     #[serde(default)]
     pub unread: bool,
 
@@ -144,7 +145,17 @@ pub struct RecipientStatus {
 }
 
 const DEFAULT_LIMIT: u32 = 50;
-const MAX_LIMIT: u32 = 500;
+
+/// The order messages were sent in: by `sent_at`, then by id. A message id is
+/// a UUIDv7, ordered by creation within the daemon, except a keyed send's,
+/// which is derived from its key: only against a message sent in the same
+/// millisecond can that one be out of place.
+#[must_use]
+pub fn send_order(a: &Message, b: &Message) -> std::cmp::Ordering {
+    (a.sent_at, a.id.0.as_ref()).cmp(&(b.sent_at, b.id.0.as_ref()))
+}
+/// The most one read returns.
+pub const MAX_LIMIT: u32 = 500;
 
 impl CommandHandler for ReadMessages {
     #[cfg(target_arch = "wasm32")]
@@ -223,9 +234,17 @@ impl CommandHandler for ReadMessages {
 
         let total_matched = visible.len() as u32;
 
-        // Newest-first; truncate to `limit`.
+        // MAR-148: unread mail is a queue, read in the order it was sent:
+        // oldest first, and `limit` keeps the oldest, so the instruction a
+        // burst refers to comes before the corrections that follow it. Any
+        // other read is history, newest first. Ties within a millisecond go
+        // by id (UUIDv7, ordered by creation), so the order is the store's
+        // no longer.
         let mut sorted: Vec<&Arc<Message>> = visible.into_iter().collect();
-        sorted.sort_by_key(|m| std::cmp::Reverse(m.sent_at));
+        sorted.sort_by(|a, b| send_order(a, b));
+        if !self.unread {
+            sorted.reverse();
+        }
         sorted.truncate(limit as usize);
 
         let views: Vec<MessageView> = sorted
