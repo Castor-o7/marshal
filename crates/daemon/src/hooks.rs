@@ -864,7 +864,7 @@ fn end_path(cmd_ctx: &CommandContext, id: &str, session: &str) {
 
 /// The session ended, so every wake path to it goes: its held wait's and any
 /// bridge's.
-fn end_all_waits(cmd_ctx: &CommandContext, sid: &str) {
+pub(crate) fn end_all_waits(cmd_ctx: &CommandContext, sid: &str) {
     let watchers: Vec<Arc<WakeWatcher>> = cmd_ctx
         .exec_query(GetAllWakeWatchers {})
         .unwrap_or_default();
@@ -945,7 +945,7 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
 /// Drop `sid`'s standing offers (MAR-82). The mail was never marked read, so
 /// it's unread again for the session if it comes back, or, by MAR-42, for
 /// its successor.
-fn drop_offers(cmd_ctx: &CommandContext, sid: &str) {
+pub(crate) fn drop_offers(cmd_ctx: &CommandContext, sid: &str) {
     let offers = cmd_ctx
         .exec_query(GetAllMessageOffers {})
         .unwrap_or_default();

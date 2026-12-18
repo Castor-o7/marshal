@@ -222,7 +222,8 @@ pub async fn run(target: Target, body: String) -> Result<()> {
         &body,
     )
     .await;
-    crate::emit_session_del(&client, &session);
+    let finished = crate::emit_session_leave(&client, &session);
+    let _ = tokio::task::spawn_blocking(move || finished.recv_timeout(crate::LEAVE_ANSWER)).await;
     tokio::time::sleep(CONNECT_POLL).await;
     result
 }

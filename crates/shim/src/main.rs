@@ -904,7 +904,7 @@ async fn serve() -> Result<()> {
                     );
                     let refreshed = {
                         let mut sess = session_for_publish.lock().unwrap();
-                        emit_session_del(&client_for_publish, &sess);
+                        emit_session_leave(&client_for_publish, &sess);
                         sess.id = current_canonical.clone();
                         sess.clone()
                     };
@@ -1204,8 +1204,9 @@ fn deregister_and_exit(client: &MykoClient, session: &Arc<Mutex<Session>>, is_co
     // the authoritative one) — nothing to deregister.
     if !is_codex && let Ok(guard) = session.lock() {
         let snapshot = guard.clone();
-        emit_session_del(client, &snapshot);
-        // One beat for the client's write thread to flush the DEL frame.
+        // Its answer (or the fallback) first, then one beat for the client's
+        // write thread to flush the last frame.
+        let _ = emit_session_leave(client, &snapshot).recv_timeout(LEAVE_ANSWER);
         std::thread::sleep(std::time::Duration::from_millis(300));
         std::process::exit(0);
     }
@@ -1291,19 +1292,58 @@ pub(crate) fn emit_session_set(
     });
 }
 
-/// DEL a Session entity. Used by the canonical-id-drift reconcile to remove the
-/// stale roster row after the session id changes under us (compact/clear), so
-/// peers don't see a ghost under the old id. The daemon's cleanup sweep is a
-/// backstop if this DEL is lost.
-fn emit_session_del(client: &MykoClient, session: &Session) {
-    // Commands execute in FIFO order on each connection; a raw DEL could
-    // overtake the preceding RegisterSession command and resurrect the row.
-    let _ = client
-        .send_command::<marshal_entities::DeleteSession, marshal_entities::DeleteSessionResult>(
-            &marshal_entities::DeleteSession {
-                id: session.id.clone(),
-            },
-        );
+/// How long a leave waits for the daemon's answer before giving up on the
+/// fallback (MAR-143).
+const LEAVE_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What a daemon from before MAR-143 answers a `LeaveSession` with.
+const NO_LEAVE: &str = "Command handler not found: LeaveSession";
+
+/// Take a session off the roster (MAR-143): on a clean exit, on the
+/// canonical-id-drift reconcile (the stale row under the old id after a
+/// compact or clear, so peers don't see a ghost), and after `marshal send`.
+/// `LeaveSession` deletes the row under the daemon's Session write lock and
+/// ends its waits and offers; a daemon that doesn't know it gets
+/// `DeleteSession`, as before. Commands run in order on a connection, so
+/// either follows the RegisterSession before it (a raw DEL could overtake
+/// it and the row come back). The daemon's cleanup sweep is a backstop if
+/// both are lost. The receiver says when it's done, fallback included, for
+/// a caller about to exit.
+pub(crate) fn emit_session_leave(
+    client: &MykoClient,
+    session: &Session,
+) -> std::sync::mpsc::Receiver<()> {
+    let (done, finished) = std::sync::mpsc::channel();
+    let cell = client.send_command::<marshal_entities::LeaveSession, ()>(
+        &marshal_entities::LeaveSession {
+            id: session.id.clone(),
+        },
+    );
+    let (answer, answered) = std::sync::mpsc::channel::<Result<(), String>>();
+    let answer = Mutex::new(Some(answer));
+    let guard = cell.subscribe(move |signal| {
+        if let hyphae::Signal::Value(value) = signal
+            && let Some(result) = (**value).clone()
+            && let Some(answer) = answer.lock().ok().and_then(|mut slot| slot.take())
+        {
+            let _ = answer.send(result);
+        }
+    });
+    cell.own(guard);
+    let (client, id) = (client.clone(), session.id.clone());
+    std::thread::spawn(move || {
+        let _cell = cell;
+        if let Ok(Err(error)) = answered.recv_timeout(LEAVE_ANSWER)
+            && error == NO_LEAVE
+        {
+            let _ = client.send_command::<
+                marshal_entities::DeleteSession,
+                marshal_entities::DeleteSessionResult,
+            >(&marshal_entities::DeleteSession { id });
+        }
+        let _ = done.send(());
+    });
+    finished
 }
 
 /// Try each well-known per-user config path in order; return the first
@@ -2139,6 +2179,83 @@ mod registration_tests {
     use myko::wire::{CommandError, MykoMessage};
     use tokio_tungstenite::tungstenite::Message;
 
+    /// The next command frame the fake daemon gets within `wait`, if any.
+    async fn next_command(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        wait: std::time::Duration,
+    ) -> Option<myko::wire::WrappedCommand> {
+        tokio::time::timeout(wait, async {
+            loop {
+                let frame = socket.next().await?.ok()?;
+                if let Message::Text(text) = frame
+                    && let Ok(MykoMessage::Command(command)) = serde_json::from_str(&text)
+                {
+                    return Some(command);
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[tokio::test]
+    async fn a_leave_falls_back_to_delete_session_only_on_a_daemon_without_it() {
+        // MAR-143: (answer to LeaveSession, whether DeleteSession follows).
+        for (answer, fallback) in [
+            (None, false),
+            (Some(NO_LEAVE), true),
+            (Some("permission denied"), false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = MykoClient::new();
+            client.set_address(Some(format!("ws://{}", listener.local_addr().unwrap())));
+            let (stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                    .await
+                    .expect("no client connected within 10 s")
+                    .unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let session: Session = serde_json::from_value(
+                serde_json::json!({"id":"leaving", "pid":1, "cwd":"/repo", "connectedAt":1}),
+            )
+            .unwrap();
+            let finished = emit_session_leave(&client, &session);
+            let leave = next_command(&mut socket, std::time::Duration::from_secs(3))
+                .await
+                .expect("a command");
+            assert_eq!(leave.command_id, "LeaveSession");
+            assert_eq!(leave.command["id"], "leaving");
+            let tx = leave.command["tx"].as_str().unwrap();
+            let reply = match answer {
+                None => MykoMessage::CommandResponse(myko::wire::CommandResponse {
+                    tx: tx.into(),
+                    response: serde_json::Value::Null,
+                }),
+                Some(error) => {
+                    MykoMessage::CommandError(CommandError::new(tx, "LeaveSession", error))
+                }
+            };
+            socket
+                .send(Message::Text(serde_json::to_string(&reply).unwrap().into()))
+                .await
+                .unwrap();
+            let next = next_command(&mut socket, std::time::Duration::from_millis(500)).await;
+            assert_eq!(next.is_some(), fallback, "answer={answer:?}");
+            if let Some(delete) = next {
+                assert_eq!(delete.command_id, "DeleteSession");
+                assert_eq!(delete.command["id"], "leaving");
+            }
+            assert!(
+                tokio::task::spawn_blocking(move || finished.recv_timeout(LEAVE_ANSWER).is_ok())
+                    .await
+                    .unwrap(),
+                "a caller about to exit hears it's done"
+            );
+            client.set_address(None);
+        }
+    }
+
     #[tokio::test]
     async fn legacy_fallback_requires_exact_unknown_command_and_current_identity() {
         for (error, drift, fallback) in [
@@ -2179,7 +2296,7 @@ mod registration_tests {
             assert_eq!(request.command_id, "RegisterSession");
             if drift {
                 let mut session = current.lock().unwrap();
-                emit_session_del(&client, &session);
+                emit_session_leave(&client, &session);
                 session.id = SessionId(Arc::from("new"));
             }
             let response = MykoMessage::CommandError(CommandError::new(

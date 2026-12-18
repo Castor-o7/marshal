@@ -887,17 +887,22 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   catch-up window resets to the hour, and a waiter's unreachable mark goes. First of this list, since
   `last_heard_at` made it a real fault. Fix: re-register with `RegisterSession`, which keeps the
   daemon's fields (`update_registered_session`), instead of a raw SET.
-- [ ] **The web console and the TS plugins register with `RegisterSession` and leave with a locked
-  command.** Today they register by raw `Session` SET (the console re-SETs its whole row every 5 s)
-  and leave by raw DEL, outside the Session write lock (MAR-136). A daemon `LeaveSession` command that
-  deletes through `sessions::delete` gives them a locked way out; `RegisterSession` already goes
-  through the lock.
+- [x] **MAR-143: A locked `LeaveSession` for every client; the shim and the web console leave and
+  register through locked commands.** The second of MAR-141's follow-ups, daemon and Rust side (the
+  plugins are MAR-142). `LeaveSession {id}` deletes the caller's own row under the Session write lock,
+  then does what a hook's session end does (succession, binding, waits, offers); an id with no row is
+  a no-op, and under auth it's checked like a setter. The shim leaves through it on a clean exit, on id
+  drift and after `marshal send`, falling back to `DeleteSession` only when the daemon answers
+  "Command handler not found: LeaveSession". The web console registers through `RegisterSession`,
+  heartbeats through `SetSessionLastActivityAt` (re-registering if its row is gone) instead of
+  re-SETting the whole row every 5 s, and leaves through `LeaveSession`, each falling back to the raw
+  event it sent before on a daemon without the command. Raw Session events aren't refused yet.
 - [ ] **Then refuse raw `Session` events from clients.** Only once the console and plugins have moved,
   and not for an older shim: its raw SET is only a fallback for a daemon without `RegisterSession`, so
   it never reaches this one.
 - [ ] **Keep accepting the shim's `DeleteSession` until v0.60.2 is gone.** It sends one on exit and on
-  id drift; refusing it would leave its row (or an old-id ghost) until the grace. A new shim can use
-  the locked leave command and fall back to `DeleteSession` on an older daemon.
+  id drift; refusing it would leave its row (or an old-id ghost) until the grace. A shim from MAR-143
+  on leaves through `LeaveSession` and sends `DeleteSession` only to an older daemon.
 - [ ] **Log a Session write whose principal isn't the row's owner, under pairing.** With pairing on,
   `SessionBinding` sees the principal on every write, so a refused write to another's row can say who
   tried, one line per writer per minute through MAR-127's limiter. Tied to turning on TLS and pairing;
