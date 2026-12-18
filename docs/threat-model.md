@@ -79,6 +79,23 @@ within about a second (the token cache plus myko's recheck) and its next connect
 Pairing the same name again does the same to the old token. Only hashes of tokens are stored, so
 the daemon's files can't be used to connect.
 
+## What the journal records
+
+Every connection to myko's port leaves a line at the default log level (MAR-112), from the
+front, which sees the real peer address (myko sees only the front's loopback address):
+
+- `[front] accepted #N from PEER (no Origin)`, or `(Origin "X", allowed)`, once myko answers 101;
+- `[front] #N from PEER is session SID`, once a session registers on it (checked every 3 s);
+- `[front] closed #N from PEER after DUR (session SID)`, for a connection that named a session or
+  lasted a minute;
+- `[front] refused PEER: WHAT` when the front or myko turns one away: an `Origin` not on
+  `MARSHAL_ALLOWED_ORIGINS` (a warning), another path, no request, a 401 from myko, a failed TLS
+  handshake, a connection cap. `[hook] refused` is the hook port's TLS listener. Refusals are one
+  line per peer address and kind a minute, with a count of the rest.
+
+So `journalctl --user -u marshal-daemon | grep 'from 192.0.2.7:'` says whether an address
+connected, when, for how long and as which session.
+
 ## Known gaps
 
 Honest, and each with where it closes.
@@ -106,5 +123,8 @@ Honest, and each with where it closes.
   loopback. Anyone with loopback access to the host is already inside the local trust boundary.
 - **The local token is a loopback trust boundary.** Its file is owner-only; a shared host where
   another account can read the operator's config directory has no defence here.
+- **An accepted hook request on 6156 leaves no line.** Hook requests come with every tool call,
+  so they aren't logged one by one; a refused one is (an `Origin`, a 401, a failed TLS handshake).
+  In plain mode, with no tokens, a device that reached 6156 could post hooks unrecorded.
 - **Not yet run outside loopback tests**: no IPv6 run, no Windows run of TLS or pairing, not yet on
   Murph with a real paired machine.
