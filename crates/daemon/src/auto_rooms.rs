@@ -153,8 +153,9 @@ impl CommandHandler for DispatchAutoRooms {
         }
 
         // A session's operator can change, and its old `op:` room shouldn't keep reaching it
-        // (MAR-50, from muster's MUS-40). A room left empty falls to the room sweep.
-        for member in stale_operator_memberships(&session, &rooms, &memberships) {
+        // (MAR-50, from muster's MUS-40); nor, now that `project` follows the agent's live cwd,
+        // its old `project:` room (MAR-153). A room left empty falls to the room sweep.
+        for member in stale_anchor_memberships(&session, &rooms, &memberships) {
             ctx.emit_del(&*member)?;
         }
 
@@ -162,26 +163,42 @@ impl CommandHandler for DispatchAutoRooms {
     }
 }
 
-/// This session's memberships of operator rooms other than its current operator's. With no
-/// operator known, there's nothing to compare against, so none are stale.
-pub fn stale_operator_memberships(
+/// Whether `room` is an anchor room `session` no longer belongs in:
+/// - an `op:` room other than its operator's, once it has one (MAR-50);
+/// - a `project:` room other than its current project's, or any `project:` room once it has no
+///   project, so a session that moved to another repository (or out of one) stops hearing the old
+///   one's broadcasts (MAR-153).
+///
+/// A transient sender joins no anchor room but `everyone`, so its `project:` rooms are stale too.
+pub fn is_stale_anchor(session: &Session, room: &Room) -> bool {
+    match &room.kind {
+        RoomKind::Auto {
+            source: AutoSource::Operator { name },
+        } => session
+            .operator
+            .as_deref()
+            .filter(|op| !op.is_empty())
+            .is_some_and(|operator| name != operator),
+        RoomKind::Auto {
+            source: AutoSource::Project { basename },
+        } => {
+            marshal_entities::is_transient_sender(session)
+                || session.project.as_deref().filter(|p| !p.is_empty()) != Some(basename.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// This session's memberships of anchor rooms it no longer belongs in ([`is_stale_anchor`]).
+pub fn stale_anchor_memberships(
     session: &Session,
     rooms: &[Arc<Room>],
     memberships: &[Arc<RoomMember>],
 ) -> Vec<Arc<RoomMember>> {
-    let Some(operator) = session.operator.as_deref().filter(|op| !op.is_empty()) else {
-        return Vec::new();
-    };
     let is_stale_room = |room_id: &RoomId| {
-        rooms.iter().any(|room| {
-            room.id == *room_id
-                && matches!(
-                    &room.kind,
-                    RoomKind::Auto {
-                        source: AutoSource::Operator { name }
-                    } if name != operator
-                )
-        })
+        rooms
+            .iter()
+            .any(|room| room.id == *room_id && is_stale_anchor(session, room))
     };
     memberships
         .iter()
