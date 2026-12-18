@@ -180,13 +180,6 @@ impl CommandHandler for SendMessage {
         // Not on the operator's allow-list, if one is set (MAR-89).
         crate::controls::sender_allowed(sender.host.as_ref().map(|h| h.name.as_str()))
             .map_err(|why| err(&ctx, &why))?;
-        // Over its allowance, if one is configured (MAR-88).
-        crate::rate::take(
-            sender.id.0.as_ref(),
-            sender.host.as_ref().map(|h| h.name.as_str()),
-        )
-        .map_err(|why| err(&ctx, &why))?;
-
         // Resolve the recipient token server-side so every harness (Claude via
         // the shim, the opencode plugin, raw HTTP-MCP) shares ONE resolution
         // policy — resolution used to live only in the shim, so plugin/HTTP
@@ -259,6 +252,15 @@ impl CommandHandler for SendMessage {
             }
             None => None,
         };
+
+        // Over its allowance, if one is configured (MAR-88). Taken after the
+        // keyed lookup (MAR-124): a retry of a send already stored is the same
+        // send, answered above, so it never spends or is refused an allowance.
+        crate::rate::take(
+            sender.id.0.as_ref(),
+            sender.host.as_ref().map(|h| h.name.as_str()),
+        )
+        .map_err(|why| err(&ctx, &why))?;
 
         let (recipient, to_operator) =
             resolve_recipient(&ctx, &sessions, self.to_session_id.0.as_ref())?;
