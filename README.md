@@ -487,7 +487,13 @@ its waiter writes the cause to stderr. After three minutes out of reach
 (`MARSHAL_UNREACHABLE_NOTICE_SECS`), it tells the session once. The waiter reads the address again after
 each failed poll, so fixing `daemon-address` is enough: the session needn't restart. A new waiter for the
 session (the next Stop) takes over from one that can't reach the daemon, rather than leaving it the lock
-(MAR-114).
+(MAR-114). The waiter keeps its diagnostics out of what the agent sees: Claude shows the agent a wait
+hook's stderr when it delivers mail, so they're printed only when it exits without delivering. The
+`unreachable` state comes from a marker beside the waiter's lock (`waiter-<session>.failing` in the config
+directory), which the next waiter to reach the daemon removes. So a waiter that dies while out of reach
+leaves the session `unreachable` until another one gets through, which is fair: nothing is waiting. Like
+the other per-session files there (`offered-`, `refused-`, `health-` and the rest), these markers aren't
+removed when a session ends.
 
 Under `--tls`, a client also needs to be paired: see above.
 

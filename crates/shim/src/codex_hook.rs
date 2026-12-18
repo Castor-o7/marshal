@@ -242,6 +242,33 @@ pub fn wait_hook(base_override: Option<&str>) {
     if delivered {
         std::process::exit(2);
     }
+    // Not delivering: what went wrong can go to stderr now, where it shows in
+    // Claude's hook log and not to the agent.
+    for line in HELD_DIAGNOSTICS
+        .lock()
+        .map(|mut d| std::mem::take(&mut *d))
+        .unwrap_or_default()
+    {
+        eprintln!("{line}");
+    }
+}
+
+/// The hook waiter's diagnostics, held until it exits. Claude shows the agent a
+/// wait hook's stderr when it exits 2 to deliver mail, so anything written
+/// there earlier would land in front of the `<marshal_inbox>` block. The
+/// waiter prints these only when it exits without delivering (MAR-114).
+static HELD_DIAGNOSTICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Say what's wrong: at once for `watch`, whose stderr no agent reads; held
+/// for the hook waiter (see [`HELD_DIAGNOSTICS`]).
+fn diag(kind: Waiter, line: String) {
+    if kind == Waiter::Hook {
+        if let Ok(mut held) = HELD_DIAGNOSTICS.lock() {
+            held.push(line);
+        }
+    } else {
+        eprintln!("{line}");
+    }
 }
 
 fn acquire_waiter_lock(
@@ -487,8 +514,11 @@ fn wait_for_mail(
         if last_failed {
             let now = resolve();
             if now != base {
-                eprintln!(
-                    "marshal-shim watch: the daemon's hook address is now {now} (was {base})"
+                diag(
+                    kind,
+                    format!(
+                        "marshal-shim watch: the daemon's hook address is now {now} (was {base})"
+                    ),
                 );
                 base = now;
             }
@@ -588,7 +618,10 @@ fn wait_for_mail(
                 let restarting =
                     restart_quiet_until.is_some_and(|until| std::time::Instant::now() < until);
                 if failing != Some(failure) && !restarting {
-                    eprintln!("marshal-shim watch: {failure} at {base}; retrying");
+                    diag(
+                        kind,
+                        format!("marshal-shim watch: {failure} at {base}; retrying"),
+                    );
                     failing = Some(failure);
                 }
                 // Out of reach, not refused: say so once, after long enough
@@ -627,8 +660,10 @@ fn wait_for_mail(
                 let until = Instant::now() + WATCH_RETRY;
                 loop {
                     if locked && yield_requested(session_id) {
-                        eprintln!(
+                        diag(
+                            kind,
                             "marshal-shim watch: a newer waiter for this session is taking over"
+                                .into(),
                         );
                         return false;
                     }
