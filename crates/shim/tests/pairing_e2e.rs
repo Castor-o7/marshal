@@ -746,3 +746,143 @@ fn the_operators_allow_list_decides_who_may_send() {
         "removing the list never took effect"
     );
 }
+
+/// MAR-122: a machine that can reach only the daemon's WebSocket port (as a1
+/// can when a firewall passes 6155 alone) has its hooks through the front: it
+/// registers, holds a wait, and is woken by mail. Its address names a port
+/// that isn't the default, so nothing falls back to a hook port (MAR-115);
+/// and no hook request writes a journal line (MAR-112).
+#[test]
+fn a_machine_that_reaches_only_the_websocket_port_registers_waits_and_is_woken() {
+    use std::io::Write as _;
+    let Some(_) = daemon_bin() else {
+        return;
+    };
+    let rig = Rig::start(&[]);
+    std::fs::create_dir_all(rig.dir.path().join("work")).unwrap();
+    let home = rig.dir.path().join("one-port-home");
+    let one_port = |args: &[&str]| {
+        let mut c = support::shim(&home);
+        c.args(args)
+            .env(
+                "MARSHAL_DAEMON_ADDRESS",
+                format!("ws://127.0.0.1:{}/myko", rig.ws),
+            )
+            .env("MARSHAL_HOST", "one-port");
+        c
+    };
+
+    let joined = rig.hook(one_port(&[]), "session-start", "one-port-session");
+    assert!(
+        text(&joined).contains("marshal_session"),
+        "session-start through the WebSocket port: {}\ndaemon log:\n{}",
+        text(&joined),
+        rig.log()
+    );
+
+    let mut waiter = one_port(&["claude-hook", "wait"])
+        .env("MARSHAL_WAITER_LOCK_WAIT_SECS", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({
+        "session_id": "one-port-session",
+        "cwd": rig.dir.path().join("work").display().to_string(),
+    });
+    waiter
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    // Wait until the daemon holds the wait, then send.
+    let mut seen = String::new();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let out = one_port(&["roster"]).output().unwrap();
+            seen = text(&out);
+            seen.contains("one-port-session") && seen.contains("waiting")
+        }),
+        "the wait was never held: {seen}"
+    );
+    let sent = one_port(&["tell", "one-port-session", "woken over one port"])
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "tell: {}", text(&sent));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = waiter.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = waiter.kill();
+            panic!("the waiter was never woken\ndaemon log:\n{}", rig.log());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let out = waiter.wait_with_output().unwrap();
+    assert_eq!(status.code(), Some(2), "waiter: {}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("woken over one port"),
+        "waiter: {}",
+        text(&out)
+    );
+
+    // The startup line names `/hook/*`; no line about a request may.
+    let log = rig.log();
+    let per_request: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("/hook/") && (l.contains("[front]") || l.contains("[hook]")))
+        .collect();
+    assert!(
+        per_request.is_empty(),
+        "a hook request wrote a journal line: {per_request:?}"
+    );
+}
+
+/// MAR-122: a pairing made with no `--hooks` names the daemon's own port, and
+/// pairing and the hooks both work through it, over TLS.
+#[test]
+fn a_pairing_needs_only_the_daemon_port() {
+    let Some(_) = daemon_bin() else {
+        return;
+    };
+    let rig = Rig::start(&["--tls"]);
+    std::fs::create_dir_all(rig.dir.path().join("work")).unwrap();
+    let out = rig
+        .daemon_cmd(&[
+            "pair-code",
+            "one-port",
+            "--address",
+            &format!("127.0.0.1:{}", rig.ws),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "pair-code: {}", text(&out));
+    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+    let out = rig.remote_shim(None, &["pair", &code]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "pair through the daemon port: {}\ndaemon log:\n{}",
+        text(&out),
+        rig.log()
+    );
+    let stored = std::fs::read_to_string(rig.dir.path().join("remote-home/config/marshal/pairing"))
+        .expect("the pairing file");
+    let pairing = marshal_entities::pairing::Pairing::from_code(stored.trim()).unwrap();
+    assert_eq!(pairing.hooks, format!("127.0.0.1:{}", rig.ws));
+    let joined = rig.hook(
+        rig.remote_shim(None, &[]),
+        "session-start",
+        "one-port-paired",
+    );
+    assert!(
+        text(&joined).contains("marshal_session"),
+        "a paired hook through the daemon port: {}\ndaemon log:\n{}",
+        text(&joined),
+        rig.log()
+    );
+}
