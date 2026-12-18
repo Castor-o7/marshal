@@ -168,6 +168,21 @@ fn a_web_page_reaches_neither_mcp_nor_the_websocket_nor_the_hooks() {
     assert_eq!(code, 403, "{reply}");
     let (code, reply) = request(d.hooks, "POST /hook/offers HTTP/1.1", offers);
     assert_eq!(code, 200, "{reply}");
+
+    // MAR-122: the hooks through the WebSocket port, under the same rule.
+    let (code, reply) = request(
+        d.public,
+        "POST /hook/offers HTTP/1.1\r\nContent-Type: text/plain\r\nOrigin: https://evil.example",
+        offers,
+    );
+    assert_eq!(code, 403, "{reply}");
+    let (code, reply) = request(d.public, "POST /hook/offers HTTP/1.1", offers);
+    assert_eq!(code, 200, "{reply}");
+    // Only the hook paths: anything else on that port is still a 404.
+    let (code, _) = request(d.public, "POST /hookish HTTP/1.1", offers);
+    assert_eq!(code, 404);
+    let (code, _) = request(d.public, "GET /hook HTTP/1.1", "");
+    assert_eq!(code, 404);
 }
 
 #[test]
