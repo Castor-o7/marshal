@@ -137,19 +137,27 @@ fn a_setter_that_races_a_forget_never_brings_the_row_back() {
         let id = format!("forgotten-{round}");
         register(&ctx, session(&id));
         let stop = Arc::new(AtomicBool::new(false));
+        let wrote = Arc::new(AtomicBool::new(false));
         let setter = {
-            let (ctx, id, stop) = (ctx.clone(), id.clone(), stop.clone());
+            let (ctx, id, stop, wrote) = (ctx.clone(), id.clone(), stop.clone(), wrote.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     // Refused once the row is gone; that's the point.
-                    let _ = SetSessionActivity {
+                    let set = SetSessionActivity {
                         id: sid(&id),
                         activity: Some(Arc::from("working")),
                     }
                     .execute(conn(&ctx, "SetSessionActivity"));
+                    if set.is_ok() {
+                        wrote.store(true, Ordering::Release);
+                    }
                 }
             })
         };
+        // Delete only once the setter is writing, so every round is a race.
+        while !wrote.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
         // The daemon's reap and forget delete through this.
         daemon::sessions::delete(&ctx, &id).expect("delete");
         stop.store(true, Ordering::Relaxed);
