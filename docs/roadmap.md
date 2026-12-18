@@ -12,6 +12,9 @@ Goal: bring the muster features the ignition-is-go team asked for into Marshal, 
 
 Everything else here supports those three, or follows them.
 
+Each pull request adds its own entry here. How they're merged when only this file conflicts is in
+[CONTRIBUTING.md](../CONTRIBUTING.md).
+
 ## Direction (operator, 2026-11-08, updated 2026-11-09)
 
 **Today's primary goal (operator, 2026-11-09):** Marshal gets muster's capabilities while staying
@@ -843,4 +846,6 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   it. Done when: `.gitattributes` gives `docs/roadmap.md merge=union`, so a merge-in, or a merge made locally and
   pushed, keeps both appended entries; `scripts/ci/test_roadmap.py`, run by `check`, fails when a story's entry
   appears twice (what a union merge does to an entry both sides edited), with MAR-78 and MAR-79 named as already
-  twice before this, for the roadmap's owner to settle.
+  twice before this, for the roadmap's owner to settle; and the watchman's trial of merging locally when only the
+  roadmap conflicts is written in CONTRIBUTING.md, with `scripts/local_merge_check.py` to check that such a merge is
+  the pull request's diff and nothing else, tested on a union merge, one with an extra line, and a wrong head.
