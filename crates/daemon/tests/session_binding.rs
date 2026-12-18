@@ -454,6 +454,83 @@ async fn a_binding_goes_when_its_session_ends() -> TestResult {
     Ok(())
 }
 
+/// MAR-152: under auth, the holder's own `DeleteSession` (and
+/// `DeleteSessions`) answers and deletes its row. myko authorizes a command
+/// twice, once on arrival and again just before running it, and the first
+/// check released the binding, so the second refused the holder and myko
+/// dropped the command without a reply: it hung to this harness's timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_holders_own_delete_answers_and_deletes_its_row() -> TestResult {
+    let guarded = daemon(true, None).await?;
+    let binding = guarded.binding.clone().expect("binding");
+    let mut alice = connect(&guarded, Some("alice")).await?;
+    let mut bob = connect(&guarded, Some("bob")).await?;
+    assert_eq!(register(&mut alice, "s1", 1).await?, ok());
+    assert_eq!(register(&mut alice, "s2", 2).await?, ok());
+    assert_eq!(register(&mut alice, "s3", 3).await?, ok());
+
+    assert_eq!(
+        command(&mut bob, "DeleteSession", json!({ "id": "s1" }), "bob-del").await?,
+        denied(),
+        "another principal's delete"
+    );
+    assert_eq!(pid_of(&guarded, "s1"), Some(1));
+    assert!(
+        binding.table().owner_of("s1").is_some(),
+        "a refusal releases nothing"
+    );
+
+    assert_eq!(
+        command(
+            &mut alice,
+            "DeleteSession",
+            json!({ "id": "s1" }),
+            "alice-del"
+        )
+        .await?,
+        ok(),
+        "the holder's own delete answers"
+    );
+    assert_eq!(pid_of(&guarded, "s1"), None, "and deletes the row");
+    assert!(binding.table().owner_of("s1").is_none(), "and releases it");
+
+    assert_eq!(
+        command(
+            &mut alice,
+            "DeleteSessions",
+            json!({ "ids": ["s2", "s3"] }),
+            "alice-dels"
+        )
+        .await?,
+        ok(),
+        "DeleteSessions too"
+    );
+    assert_eq!(
+        (pid_of(&guarded, "s2"), pid_of(&guarded, "s3")),
+        (None, None)
+    );
+
+    assert_eq!(
+        register(&mut bob, "s1", 5).await?,
+        ok(),
+        "the id is free again"
+    );
+    // Released isn't owned: alice's delete of what bob now holds is refused.
+    assert_eq!(
+        command(
+            &mut alice,
+            "DeleteSession",
+            json!({ "id": "s1" }),
+            "alice-late"
+        )
+        .await?,
+        denied(),
+        "a former holder can't delete what another now holds"
+    );
+    assert_eq!(pid_of(&guarded, "s1"), Some(5));
+    Ok(())
+}
+
 /// Codex sessions, and Claude's hook-registered ones, never pass through
 /// myko. They belong to the configured local principal, so the daemon host's
 /// own processes act for them and a remote principal can't. The local

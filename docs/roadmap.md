@@ -955,3 +955,14 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   machine, IPv6 with the v6 peer in the journal, a Postgres-backed restart keeping pairings, sessions and mail),
   that the restart run showed MAR-83's gap happening, and what's still not run (macOS, Windows TLS and pairing,
   a real Claude Code, on Murph with a real paired machine).
+- [ ] **MAR-152: Under auth, the holder's own DeleteSession answers and deletes its row.** From rugged-gull (12-18),
+  a blocker for turning TLS and pairing on: with `--tls` and pairing, the holder's own `DeleteSession` never
+  answered and didn't delete the row (the e2e harness's 10 s timeout), so `launch first_task` would hang. The
+  cause: myko authorizes a command twice, on arrival and again just before running it
+  (`ws_handler::execute_command_job`), and MAR-141's check of a delete released what it named, so the second check
+  found nobody holding it, refused, and myko dropped the command without a reply. Done when: a delete's check
+  passes for the holder, or, within a minute, for the principal whose own delete released the id; a release by
+  anything else (a revoke, a session end, the sweep) doesn't count, and a claim of the id ends it; with an e2e
+  test under auth of `DeleteSession` and `DeleteSessions` (it failed at the timeout before the fix) and a unit
+  test of the window and its edges. myko dropping a command silently when its second check refuses is myko's,
+  noted rather than changed (no new upstream PRs).
