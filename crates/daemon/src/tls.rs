@@ -185,7 +185,7 @@ async fn forward(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))
         .and_then(|done| done);
-    let mut tls = match handshake {
+    let tls = match handshake {
         Ok(tls) => tls,
         Err(e) => {
             // MAR-112: a peer that can't complete the handshake (a wrong pin,
@@ -202,10 +202,8 @@ async fn forward(
     if gate {
         return crate::front::gate_and_forward(tls, peer, upstream, hooks).await;
     }
-    let mut inner = TcpStream::connect(upstream).await?;
-    let _ = inner.set_nodelay(true);
-    tokio::io::copy_bidirectional(&mut tls, &mut inner).await?;
-    Ok(())
+    // The hook port: one request, passed on naming its client (MAR-133).
+    crate::front::pass_hook(tls, peer, upstream).await
 }
 
 /// The name a refusal's journal line gives the listener: `front` for

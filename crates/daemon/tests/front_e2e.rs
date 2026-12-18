@@ -250,3 +250,49 @@ fn myko_s_own_port_serves_nothing_at_the_known_paths() {
     };
     assert!(!hex_run(gateway), "{gateway}");
 }
+
+/// MAR-133: a hook through the front is logged with its client's address,
+/// not the front's loopback one, and an `X-Marshal-Peer` the client wrote
+/// itself is replaced, so it can't name another address.
+#[test]
+fn a_hook_through_the_front_names_its_client_whatever_it_claims() {
+    let d = start(&[]);
+    let mut s = TcpStream::connect(d.public).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let client = s.local_addr().unwrap();
+    let body = r#"{"session_id":"mar-133-spoof","cwd":"/tmp/mar-133"}"#;
+    write!(
+        s,
+        "POST /hook/prompt-submit?host=elsewhere HTTP/1.1\r\nHost: {}\r\n\
+         X-Marshal-Peer: 203.0.113.9:1\r\nContent-Length: {}\r\n\r\n{body}",
+        d.public,
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    let _ = s.read_to_string(&mut reply);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+
+    let log_path = d.state.path().join("daemon.log");
+    let started = Instant::now();
+    let line = loop {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if let Some(line) = log.lines().find(|l| l.contains("mar-133-spoof")) {
+            break line.to_string();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no new-session line:\n{log}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        line.contains(&format!("[hook] new session from {client}")),
+        "{line}"
+    );
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !log.contains("203.0.113.9"),
+        "the client's own header was believed:\n{log}"
+    );
+}

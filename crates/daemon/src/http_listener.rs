@@ -183,7 +183,7 @@ async fn handle_conn(
     };
 
     let request = hooks::HookRequest {
-        peer: Some(peer),
+        peer: Some(client_peer(peer, &head)),
         path: path.to_string(),
     };
     if path == "/hook/wait" {
@@ -221,6 +221,21 @@ async fn handle_conn(
         }
         None => write_response(&mut stream, 404, "not found").await,
     }
+}
+
+/// The client a request is from (MAR-133): the connection's peer, unless that
+/// is loopback and the request names one in `X-Marshal-Peer`, which a front
+/// on this host sets after removing any the client sent. From any other peer
+/// the header is ignored, so a machine can't name another address; a process
+/// on this host could, and is inside the loopback trust boundary already.
+pub fn client_peer(peer: SocketAddr, head: &str) -> SocketAddr {
+    if !peer.ip().is_loopback() {
+        return peer;
+    }
+    crate::front::Head::parse(head)
+        .header(crate::front::PEER_HEADER)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(peer)
 }
 
 /// The request's verified principal (MAR-81): `Ok(None)` with no pairing
@@ -402,4 +417,39 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::client_peer;
+    use std::net::SocketAddr;
+
+    const HEAD: &str = "POST /hook/session-start HTTP/1.1\r\nX-Marshal-Peer: 192.0.2.77:50406";
+
+    #[test]
+    fn a_lan_peer_cannot_name_another_address() {
+        let lan: SocketAddr = "192.168.1.20:40000".parse().unwrap();
+        assert_eq!(client_peer(lan, HEAD), lan);
+    }
+
+    #[test]
+    fn the_front_on_loopback_names_the_client() {
+        let front: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        assert_eq!(
+            client_peer(front, HEAD),
+            "192.0.2.77:50406".parse().unwrap()
+        );
+        let v6: SocketAddr = "[::1]:51000".parse().unwrap();
+        assert_eq!(client_peer(v6, HEAD), "192.0.2.77:50406".parse().unwrap());
+    }
+
+    #[test]
+    fn loopback_without_a_usable_header_is_itself() {
+        let local: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        assert_eq!(client_peer(local, "POST /hook/x HTTP/1.1"), local);
+        assert_eq!(
+            client_peer(local, "POST /hook/x HTTP/1.1\r\nX-Marshal-Peer: nonsense"),
+            local
+        );
+    }
 }
