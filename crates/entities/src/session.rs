@@ -338,7 +338,11 @@ pub struct Session {
 
     /// Project name: the name of the git repository containing this session's
     /// `cwd`, the same from any linked worktree of it, so a worktree folder
-    /// named for a story reads as its repository (MAR-156). Resolved by the
+    /// named for a story reads as its repository (MAR-156). Where a remote
+    /// names the repository (the branch's upstream remote, else the one
+    /// remote, else `origin`, from local config), that name is taken, so a
+    /// separate clone in a team-named folder reads as its repository too, and
+    /// a fork as its repository's own name (MAR-159). Resolved by the
     /// shim (the daemon can't run `git` against a remote shim's filesystem):
     /// at startup, and again whenever the agent's live `cwd` (which its hooks
     /// report) moves (MAR-153), so it names where the agent is working, not

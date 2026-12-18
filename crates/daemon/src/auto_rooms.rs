@@ -8,7 +8,9 @@
 //! - `op:<operator>`         — when `Session.operator` is populated.
 //! - `project:<basename>`    — when `Session.project` is populated
 //!   (the shim resolves it from `git rev-parse --git-common-dir`: the
-//!   repository's name, the same from any linked worktree of it, MAR-156).
+//!   repository's name, the same from any linked worktree of it, MAR-156;
+//!   a remote's repository name when the repository has one, so a separate
+//!   clone in a team-named folder reads as its repository too, MAR-159).
 //!
 //! `host:<name>` is intentionally NOT an anchor. One agent per node made
 //! it a singleton in almost every case, host isn't a coordination axis
