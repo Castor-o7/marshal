@@ -97,9 +97,10 @@ front, which sees the real peer address (myko sees only the front's loopback add
 A hook request that registers a session the daemon didn't have leaves one line (MAR-127):
 
 - `[hook] new session from PEER: SID: operator "O", host "H", harness "C", cwd "D" via /hook/ROUTE`,
-  plus `paired as "NAME"` under `--tls`. Later hooks for the same session leave none. Like
-  refusals, it's one line per peer address a minute, with a count of the rest, so a flood of fresh
-  session ids from one address can't flood the journal.
+  plus `paired as "NAME"` under `--tls`. Later hooks for the same session leave none. Each
+  peer address gets 20 such lines a minute, then a count of the rest on its next line, so a reboot's
+  worth of sessions all sharing `127.0.0.1` is each named, and a flood of fresh session ids from one
+  address can't flood the journal. Past 4096 addresses in a minute, the rest share one line.
 
 In plain mode nothing on the hook port is checked (MAR-116): the operator, host and cwd in that
 line are what the request declared, not facts, and the peer address is the only part the daemon

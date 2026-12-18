@@ -730,8 +730,8 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   refuses registrations from outside an allow list, with a test of each refusal.
 - [x] **MAR-127: The hook listener logs each new session it registers.** The first step toward MAR-116:
   log, don't refuse. A hook request that creates a session row leaves one line with its peer address
-  and what it declared (operator, host, harness, cwd, route, and the pairing name under `--tls`), rate
-  limited per peer like MAR-113's refusals. Refusing hooks with no WebSocket session from their peer
+  and what it declared (operator, host, harness, cwd, route, and the pairing name under `--tls`), 20 lines
+  per peer a minute and then a count, on MAR-113's limiter. Refusing hooks with no WebSocket session from their peer
   would refuse real first registrations, since SessionStart registers before the MCP shim binds.
 - [ ] **MAR-106: Later: The roster's liveness fields say what they measure.** From the 0xF triage (item 18;
   chipper-chipmunk finding 7): `last_activity_at`'s doc claimed periodic heartbeats, which don't exist, and a
