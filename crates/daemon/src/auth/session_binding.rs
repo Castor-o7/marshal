@@ -16,7 +16,9 @@
 //!   is fine.
 //! - A command naming a session must name one the caller holds: `asSession`
 //!   on SendMessage, BroadcastMessage, ReadMessages, AckMessages, JoinRoom and
-//!   LeaveRoom, and `id` on every `SetSession*` setter.
+//!   LeaveRoom, `id` on every `SetSession*` setter, and `id` on myko's
+//!   generated `DeleteSession` and every id in `DeleteSessions` (MAR-141). A
+//!   delete releases what it names, as a client's `Session` DEL does.
 //! - A client event writing another session's row: a `Session` DEL, a
 //!   `Message` (as its sender), a `MessageRead`, a `RoomMember` or a
 //!   `WakeWatcher`.
@@ -258,6 +260,27 @@ impl<A: Authorizer> SessionBinding<A> {
             && let Some(id) = field("id")
         {
             self.table.must_own(who, id)?;
+        }
+        // MAR-141: myko generates these for Session, and they named no session
+        // this checked, so any principal could delete any session. All or
+        // nothing: one id the caller doesn't hold refuses the whole command.
+        if operation == "DeleteSession" || operation == "DeleteSessions" {
+            let ids: Vec<&str> = if operation == "DeleteSession" {
+                field("id").into_iter().collect()
+            } else {
+                arguments
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default()
+            };
+            for id in &ids {
+                self.table.must_own(who, id)?;
+            }
+            for id in ids {
+                self.table.release(id);
+            }
+            return Ok(());
         }
         if let Some(as_session) = field("asSession") {
             self.table.must_own(who, as_session)?;
@@ -616,6 +639,116 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_delete_and_a_revoke_release_a_binding_once_between_them() {
+        // MAR-141 beside MAR-138: an allowed DeleteSession releases the
+        // binding, so the revoke sweep no longer lists it; a second release
+        // is a no-op and keeps who held it for succession.
+        let binding = SessionBinding::new(AllowAll, None);
+        let mut laptop = identity("laptop");
+        laptop.principal.issuer = crate::pairing::ISSUER.into();
+        laptop.principal.kind = PrincipalKind::Agent;
+        for id in ["deleted", "revoked"] {
+            assert!(
+                binding
+                    .authorize(&laptop, command("RegisterSession", &register(id)))
+                    .is_ok()
+            );
+        }
+        assert!(
+            binding
+                .authorize(
+                    &laptop,
+                    command("DeleteSession", &json!({ "id": "deleted" }))
+                )
+                .is_ok()
+        );
+        let unpaired = |_: &str| false;
+        assert_eq!(
+            binding.table().held_by_unpaired(unpaired),
+            vec![(Arc::from("revoked"), "laptop".to_string())],
+            "the deleted session left nothing for the revoke to release"
+        );
+        assert!(!binding.table().release("deleted"), "released once already");
+        assert_eq!(
+            binding.table().owner_or_former("deleted").as_deref(),
+            Some(principal_key(&laptop.principal).as_str()),
+            "the first release's record stands"
+        );
+        // The revoke's release, then a late delete from the same machine:
+        // refused, since it holds nothing now (its token is refused anyway).
+        assert!(binding.table().release("revoked"));
+        assert!(binding.table().held_by_unpaired(unpaired).is_empty());
+        assert_eq!(
+            binding.authorize(
+                &laptop,
+                command("DeleteSession", &json!({ "id": "revoked" }))
+            ),
+            Err(AuthError::Forbidden)
+        );
+    }
+
+    #[test]
+    fn a_principal_deletes_only_the_sessions_it_holds() {
+        // MAR-141: myko's generated DeleteSession / DeleteSessions.
+        let binding = SessionBinding::new(AllowAll, None);
+        let alice = identity("alice");
+        let bob = identity("bob");
+        for (who, id) in [(&alice, "a1"), (&alice, "a2"), (&bob, "b1")] {
+            assert!(
+                binding
+                    .authorize(who, command("RegisterSession", &register(id)))
+                    .is_ok()
+            );
+        }
+        let one = |id: &str| json!({ "id": id });
+        assert_eq!(
+            binding.authorize(&bob, command("DeleteSession", &one("a1"))),
+            Err(AuthError::Forbidden),
+            "bob can't delete alice's session"
+        );
+        assert_eq!(
+            binding.authorize(&alice, command("DeleteSession", &one("never-registered"))),
+            Err(AuthError::Forbidden),
+            "nor a session nobody holds"
+        );
+        assert_eq!(
+            binding.authorize(
+                &alice,
+                command("DeleteSessions", &json!({ "ids": ["a2", "b1"] }))
+            ),
+            Err(AuthError::Forbidden),
+            "one id she doesn't hold refuses the whole batch"
+        );
+        assert_eq!(
+            binding.table().owner_of("a2").as_deref(),
+            Some(principal_key(&alice.principal).as_str()),
+            "a refused batch releases nothing"
+        );
+        assert_eq!(
+            binding.authorize_anonymous(command("DeleteSession", &one("a1"))),
+            Err(AuthError::Forbidden),
+            "an anonymous caller holds nothing"
+        );
+
+        assert!(
+            binding
+                .authorize(&alice, command("DeleteSession", &one("a1")))
+                .is_ok()
+        );
+        assert_eq!(
+            binding.table().owner_of("a1"),
+            None,
+            "her delete releases it"
+        );
+        assert!(
+            binding
+                .authorize(&bob, command("DeleteSessions", &json!({ "ids": ["b1"] })))
+                .is_ok()
+        );
+        assert_eq!(binding.table().owner_of("b1"), None);
     }
 
     #[test]

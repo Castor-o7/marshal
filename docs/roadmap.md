@@ -875,3 +875,30 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   the registration self-check put it back within seconds). `sessions::delete_if` re-reads the row under
   the Session write lock and deletes only if it's the row the sweep judged; otherwise it stays, and the
   next sweep judges it afresh ("not reaping session … it changed").
+- [x] **MAR-141: Under auth, a principal deletes only the sessions it holds.** myko's generated
+  `DeleteSession` and `DeleteSessions` named no session `SessionBinding` checked, so with pairing on
+  any principal could delete any session. Now each id must be the caller's (all or nothing), and a
+  delete releases what it names, as a client's `Session` DEL does. Every current user deletes its own
+  row (the shim on exit, on id drift and after `marshal send`; launch's first task), v0.60.2
+  included. Plain mode is unchanged; the threat model says what it leaves open.
+- [ ] **The TS plugins' reconnect re-SET clears fields the daemon writes.** On reconnect, opencode, pi
+  and prime-agent re-SET every Session row from a cached copy, which has no `last_heard_at`,
+  `waiter_unreachable_since` or `current_task`. So each reconnect blanks them: MAR-134's mail
+  catch-up window resets to the hour, and a waiter's unreachable mark goes. First of this list, since
+  `last_heard_at` made it a real fault. Fix: re-register with `RegisterSession`, which keeps the
+  daemon's fields (`update_registered_session`), instead of a raw SET.
+- [ ] **The web console and the TS plugins register with `RegisterSession` and leave with a locked
+  command.** Today they register by raw `Session` SET (the console re-SETs its whole row every 5 s)
+  and leave by raw DEL, outside the Session write lock (MAR-136). A daemon `LeaveSession` command that
+  deletes through `sessions::delete` gives them a locked way out; `RegisterSession` already goes
+  through the lock.
+- [ ] **Then refuse raw `Session` events from clients.** Only once the console and plugins have moved,
+  and not for an older shim: its raw SET is only a fallback for a daemon without `RegisterSession`, so
+  it never reaches this one.
+- [ ] **Keep accepting the shim's `DeleteSession` until v0.60.2 is gone.** It sends one on exit and on
+  id drift; refusing it would leave its row (or an old-id ghost) until the grace. A new shim can use
+  the locked leave command and fall back to `DeleteSession` on an older daemon.
+- [ ] **Log a Session write whose principal isn't the row's owner, under pairing.** With pairing on,
+  `SessionBinding` sees the principal on every write, so a refused write to another's row can say who
+  tried, one line per writer per minute through MAR-127's limiter. Tied to turning on TLS and pairing;
+  plain mode can't do it (threat model).
