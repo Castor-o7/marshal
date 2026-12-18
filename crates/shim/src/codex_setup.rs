@@ -58,15 +58,9 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         // Under test this refuses, so a test can't write a Codex config that
         // points at a live daemon (MAR-56).
         .unwrap_or_else(crate::fallback_daemon_address);
-    let host = ws
-        .strip_prefix("ws://")
-        .or_else(|| ws.strip_prefix("wss://"))
-        .unwrap_or("localhost:6155")
-        .split(['/', ':'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("localhost");
-    let hook_base = format!("http://{host}:6156");
+    // The hooks go where the WebSocket does (MAR-122): a daemon from before
+    // it is found on its hook port by the hook itself.
+    let hook_base = crate::codex_hook::base_from_daemon(&ws);
 
     let home = codex_home(home_override)?;
     std::fs::create_dir_all(&home)?;

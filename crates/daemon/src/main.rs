@@ -495,10 +495,16 @@ impl PlainFront {
             Err(_) => daemon::front::pick_loopback(bind.is_ipv6())
                 .context("marshal-daemon: a loopback port for myko")?,
         };
+        // The front forwards hook requests to the hook listener (MAR-122).
+        let hooks = hook_listener
+            .as_ref()
+            .ok()
+            .and_then(|listener| listener.local_addr().ok())
+            .map(daemon::front::hook_upstream);
         tokio::spawn(async move {
             daemon::tls::wait_for_upstream(myko).await;
             match socket.listen(1024) {
-                Ok(listener) => daemon::front::serve_plain(listener, myko).await,
+                Ok(listener) => daemon::front::serve_plain(listener, myko, hooks).await,
                 Err(e) => {
                     // No public port, no daemon: exit, so the service restarts.
                     log::error!("[front] can't listen on {public}: {e}");
@@ -577,7 +583,15 @@ impl TlsFront {
         let myko_acceptor = acceptor.clone();
         tokio::spawn(async move {
             daemon::tls::wait_for_upstream(myko).await;
-            daemon::tls::serve(public_listener, myko_acceptor, myko, myko_limits, true).await;
+            daemon::tls::serve(
+                public_listener,
+                myko_acceptor,
+                myko,
+                myko_limits,
+                true,
+                Some(hooks_inner),
+            )
+            .await;
         });
         tokio::spawn(daemon::tls::serve(
             public_hooks_listener,
@@ -585,6 +599,7 @@ impl TlsFront {
             hooks_inner,
             hook_limits,
             false,
+            None,
         ));
         Ok(Self {
             public,
@@ -863,18 +878,11 @@ fn pair_code(args: &[std::ffi::OsString]) -> i32 {
              reach; give --address or MARSHAL_ADVERTISE"
         );
     }
-    // The hook listener is on the same host as the daemon, on
-    // MARSHAL_HOOK_BIND's port unless --hooks says otherwise.
-    let hooks = hooks.unwrap_or_else(|| {
-        let host = address
-            .rsplit_once(':')
-            .map_or(address.as_str(), |(h, _)| h);
-        let port = std::env::var("MARSHAL_HOOK_BIND")
-            .ok()
-            .and_then(|b| b.rsplit_once(':').map(|(_, p)| p.to_string()))
-            .unwrap_or_else(|| DEFAULT_HOOK_BIND.rsplit_once(':').unwrap().1.to_string());
-        format!("{host}:{port}")
-    });
+    // The front on the daemon's own port serves the hooks and `/pair` too
+    // (MAR-122), so a paired machine needs that one port unless --hooks names
+    // another (the hook listener's own, say, for a daemon behind something
+    // that passes only the WebSocket).
+    let hooks = hooks.unwrap_or_else(|| address.clone());
     let store = daemon::pairing::Store::open(&state);
     let secret = match store.add_invite(&name, ttl) {
         Ok(secret) => secret,
