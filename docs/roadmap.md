@@ -723,3 +723,14 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   its mutex. Done when: the table never holds more than the cap; a refusal from an address past it shares one
   line a minute per listener and kind, which says so, and its count is flushed like the others; `admit` never
   scans; with a unit test at a small cap.
+- [ ] **MAR-123: A session registered by a hook alone ages out.** From the live roster (lucid-stag, 12-17):
+  rugged-gull's four sessions from a1, registered by hooks with no shim and nothing after, were still listed
+  ~30 min on, past MAR-109's grace, and had to be `forget`-ed by hand. A row with no WS client takes the pull
+  branch, which reaped only after a day of hook silence (`PULL_STALE_AFTER`). Done when: a hook-only row with
+  no hook since registering (no prompt, no tool), and no held wait or bridge wake path, goes at the remote
+  grace (20 min, `MARSHAL_REMOTE_GRACE_SECS`), local or remote. Why not 60 s locally: such a row has no
+  disconnect to time, and a shim that hasn't attached yet, or a Codex TUI not yet given its first prompt, looks
+  the same; a live one reaped is repaired by its next hook, and keeps its direct mail, and its handle unless a successor took it (MUS-3). A hook-only row
+  holding a wait or a bridge's wake path is never reaped (MAR-6), and the day-long backstop stays for rows used
+  after registering. A test registers by hooks alone and watches the row go while the waiting, bridged and used
+  ones stay.
