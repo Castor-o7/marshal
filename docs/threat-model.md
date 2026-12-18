@@ -128,6 +128,16 @@ that header only from a loopback peer, so another machine can't name an address 
 process on the daemon's host could, as it could post anything else there. Under `--tls` the
 pairing name still says which machine it is.
 
+What plain mode can refuse, then, is an address and nothing else (MAR-157): the TCP peer, or the
+`X-Marshal-Peer` a front sets, believed only from loopback. It can't refuse by identity: the
+operator, host, cwd and harness in a hook request are declared, and anything that can reach the port
+can declare any of them. On the operator's daemon host the address check is the host firewall, not
+the daemon: it admits the daemon's ports only from loopback and a named list of client addresses.
+Where those addresses come from DHCP without a reservation, the rule has to follow a client when its
+address moves, or that client is shut out and whatever takes the old address is let in. A host
+running the daemon with no such firewall has no check at all. MAR-116 stays open as the operator's choice
+between `--tls` with pairing and an allow list in the daemon itself.
+
 Every session is named in the journal, whichever way it registers first: a session whose first
 hook creates its row gets `[hook] new session`, and one whose MCP shim registers over the
 WebSocket first gets the front's `[front] #N from PEER is session SID` (its later hooks find the
