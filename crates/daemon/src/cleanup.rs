@@ -901,6 +901,7 @@ mod tests {
             cwd: "/repo".into(),
             git_branch: None,
             current_task: None,
+            current_task_at: None,
             session_name: None,
             activity: None,
             activity_at: None,
@@ -918,6 +919,8 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            shim_version: None,
+            shim_commit: None,
             harness: None,
             identity: None,
         };
