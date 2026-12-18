@@ -336,14 +336,16 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostInfo>,
 
-    /// Project basename — the basename of the git repo root containing
-    /// this session's `cwd`. Resolved by the shim (the daemon can't run
-    /// `git` against a remote shim's filesystem): at startup, and again
-    /// whenever the agent's live `cwd` (which its hooks report) moves
-    /// (MAR-153), so it names where the agent is working, not where it
-    /// started. Anchors the auto-room `project:<basename>`; a session
-    /// leaves its old one when this changes. `None` when `cwd` isn't
-    /// inside a git repo.
+    /// Project name: the name of the git repository containing this session's
+    /// `cwd`, the same from any linked worktree of it, so a worktree folder
+    /// named for a story reads as its repository (MAR-156). Resolved by the
+    /// shim (the daemon can't run `git` against a remote shim's filesystem):
+    /// at startup, and again whenever the agent's live `cwd` (which its hooks
+    /// report) moves (MAR-153), so it names where the agent is working, not
+    /// where it started. Anchors the auto-room `project:<name>`; a session
+    /// leaves its old one when this changes. `None` when `cwd` isn't inside a
+    /// git repo. A session only the hooks registered has its `cwd`'s last
+    /// component instead, until a shim resolves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 
