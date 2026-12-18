@@ -170,7 +170,7 @@ impl Drop for RunningLauncher {
 
 #[test]
 fn codex_run_normal_exit_stops_bridge() {
-    let mut launcher = start_launcher(true);
+    let mut launcher = start_launcher(true, None);
     let bridge = launcher.descendants[0];
 
     let status = launcher.child.wait().expect("wait for launcher");
@@ -180,7 +180,7 @@ fn codex_run_normal_exit_stops_bridge() {
 
 #[test]
 fn codex_run_death_stops_bridge() {
-    let mut launcher = start_launcher(false);
+    let mut launcher = start_launcher(false, None);
     let bridge = start_tui(&mut launcher);
 
     unsafe {
@@ -191,7 +191,24 @@ fn codex_run_death_stops_bridge() {
     assert_process_exits(bridge);
 }
 
-fn start_launcher(exit_tui: bool) -> RunningLauncher {
+/// MAR-128: under a TMPDIR long enough to put the TUI proxy socket past
+/// `sun_path` (49 bytes or more), the bridge used to fail to bind it and exit,
+/// and the test timed out waiting for it. The socket now goes somewhere it fits.
+#[test]
+fn codex_run_bridges_under_a_long_tmpdir() {
+    let base = tempfile::tempdir().expect("temporary directory");
+    let long = base.path().join("t".repeat(100));
+    fs::create_dir_all(&long).expect("long TMPDIR");
+    assert!(long.as_os_str().len() + 59 > 107, "{}", long.display());
+    let mut launcher = start_launcher(true, Some(&long));
+    let bridge = launcher.descendants[0];
+
+    let status = launcher.child.wait().expect("wait for launcher");
+    assert!(status.success());
+    assert_process_exits(bridge);
+}
+
+fn start_launcher(exit_tui: bool, tmpdir: Option<&Path>) -> RunningLauncher {
     let temp = tempfile::tempdir().expect("temporary fake Codex directory");
     let app_server = FakeAppServer::spawn(&temp.path().join("app-server.sock"));
     let codex = temp.path().join("codex");
@@ -204,7 +221,11 @@ fn start_launcher(exit_tui: bool) -> RunningLauncher {
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o755))
         .expect("make fake Codex executable");
 
-    let child = support::shim(support::shared_home())
+    let mut command = support::shim(support::shared_home());
+    if let Some(tmpdir) = tmpdir {
+        command.env("TMPDIR", tmpdir);
+    }
+    let child = command
         .arg("codex-run")
         .env("MARSHAL_CODEX_BIN", &codex)
         .env("FAKE_CODEX_MARKER", &marker)

@@ -253,10 +253,14 @@ async fn run_sweeper(ctx: MykoServerContext) {
 /// auto-rooms by the `auto_rooms` saga on its next Session SET; an adhoc room
 /// it had joined it must join again.
 ///
-/// One exception: a session a later one may still take over (MAR-9) keeps its
-/// adhoc memberships, so the takeover can move them to its successor
-/// ([`crate::succession::awaiting_successor`]). They go once it's taken over,
-/// or once it can't be.
+/// One exception: a reaped or ended session keeps its adhoc memberships for
+/// `REMEMBER_REMOVED_MS` (24 h) after this daemon saw it go, unless a later
+/// session has taken it over ([`crate::succession::keeps_rooms`]). Back under
+/// the same id within that, it's in its rooms again and reads the mail sent
+/// while it was gone (MAR-132); a successor gets them moved (MAR-19). Past the
+/// window, or once taken over, they go. The window is in memory, so after a
+/// daemon restart a session reaped before it is no longer known to have gone,
+/// and its memberships go on the first sweep.
 pub fn sweep_memberships(ctx: &MykoServerContext) {
     let (Some(members), Some(sessions)) = (
         ctx.registry.get(RoomMember::ENTITY_NAME_STATIC),
@@ -298,7 +302,7 @@ pub fn sweep_memberships(ctx: &MykoServerContext) {
         if adhoc.contains(&member.room_id.0)
             && awaiting
                 .get_or_insert_with(|| {
-                    crate::succession::awaiting_successor(
+                    crate::succession::keeps_rooms(
                         &crate::succession::internal_ctx(ctx),
                         Utc::now().timestamp_millis(),
                     )

@@ -800,6 +800,22 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   binding is one of them, both in the 5 s self-check (which then registers again within ~10 s) and in the
   hold-until-registered before a write; an unread list falls back to the old test; with an end-to-end test against
   the real daemon and shim that fails on the old check.
+- [ ] **MAR-131: `marshal://messages` holds until the session is registered.** From chipper-chipmunk's delivery
+  review (candidate 7; muster's MUS-114). Corrected: an early read isn't answered empty or wrong. The daemon
+  finds whose mail to read by the connection's binding, so a read before the registration lands (just after
+  connecting, or a daemon restart) is refused `[unregistered]`. Done when: the read goes through the write tools'
+  hold (wait until registered, then retry once on an unbound refusal; not under Codex, which names itself by
+  `asSession`); with an end-to-end test, against the real daemon and shim, of a read made while the row is bound
+  to a gone connection, which fails on the old path.
+- [ ] **MAR-132: A reaped session keeps its ad-hoc rooms for 24 h, identity or not.** From chipper-chipmunk's delivery
+  review (candidate 6), proposal agreed with the watchman. Auto-rooms come back with the registration saga and
+  `rally:` rooms with Rally's next `SetRoomMembers`. Ad-hoc memberships were kept only for a session with an
+  identity (MAR-19, for a successor), so a session without one, such as `MARSHAL_IDENTITY=none` or a shim that
+  declares no harness, lost them at the reap even when it came back under its own id. Done when: the sweeper keeps
+  the ad-hoc memberships of every session it saw go within `REMEMBER_REMOVED_MS` (24 h) and that nothing took
+  over; a broadcast still counts only members on the roster; with tests of a session back within the window that
+  reads the room mail sent while it was gone, a broadcast that doesn't count the ghost, and a reap past the window.
+  The window is in memory, so a daemon restart forgets it, and the memberships go on the first sweep after.
 - [ ] **MAR-123: A session registered by a hook alone ages out.** From the live roster (lucid-stag, 12-17):
   rugged-gull's four sessions from a1, registered by hooks with no shim and nothing after, were still listed
   ~30 min on, past MAR-109's grace, and had to be `forget`-ed by hand. A row with no WS client takes the pull
@@ -811,3 +827,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   holding a wait or a bridge's wake path is never reaped (MAR-6), and the day-long backstop stays for rows used
   after registering. A test registers by hooks alone and watches the row go while the waiting, bridged and used
   ones stay.
+- [ ] **MAR-128: codex-run's TUI proxy socket fits under a long TMPDIR.** Found by MAR-117's local runs: the
+  socket was `$TMPDIR/marshal-codex-tui-<uuid>.sock`, 59 bytes past TMPDIR, so a TMPDIR of 49 bytes or more put
+  it past `sun_path` (108 on Linux). The bridge failed to bind it and exited, and `codex-run` said only that the
+  bridge "exited before it was ready", then started Codex without live delivery. Done when: the socket goes in
+  TMPDIR if it fits, else `XDG_RUNTIME_DIR`, else `/tmp`; where none fits, the fallback warning says the path's
+  length and the limit and to set a shorter TMPDIR; a unit test covers each choice and the error, and
+  `codex_run_cleanup` runs `codex-run` under a 100-byte TMPDIR and its bridge comes up (it fails on main).

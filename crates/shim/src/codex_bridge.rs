@@ -944,8 +944,11 @@ fn launch_app_server(codex: &str) -> Result<LaunchedAppServer> {
              Codex live delivery was not started"
         );
     }
-    let proxy_path =
-        std::env::temp_dir().join(format!("marshal-codex-tui-{}.sock", uuid::Uuid::new_v4()));
+    let proxy_path = tui_proxy_path(
+        &std::env::temp_dir(),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        &format!("marshal-codex-tui-{}.sock", uuid::Uuid::new_v4()),
+    )?;
     Ok(LaunchedAppServer {
         remote: format!("unix://{}", proxy_path.display()),
         bridge_args: vec![
@@ -955,6 +958,39 @@ fn launch_app_server(codex: &str) -> Result<LaunchedAppServer> {
         child: None,
         proxy_path: Some(proxy_path),
     })
+}
+
+/// The longest path a Unix socket can be bound at: `sun_path`, less its NUL.
+#[cfg(target_os = "linux")]
+const SOCKET_PATH_MAX: usize = 107;
+#[cfg(all(unix, not(target_os = "linux")))]
+const SOCKET_PATH_MAX: usize = 103;
+
+/// Where the Codex TUI proxy socket goes (MAR-128): in the temporary
+/// directory if the path fits a Unix socket's, else in `runtime` (the user's
+/// private `XDG_RUNTIME_DIR`), else in `/tmp`. A TMPDIR of 49 bytes or more
+/// put it past `sun_path`; the bridge then failed to bind it and exited, and
+/// `codex-run` only said the bridge "exited before it was ready".
+#[cfg(unix)]
+fn tui_proxy_path(temp: &Path, runtime: Option<PathBuf>, name: &str) -> Result<PathBuf> {
+    let first = temp.join(name);
+    let candidates = [
+        Some(temp.to_path_buf()),
+        runtime,
+        Some(PathBuf::from("/tmp")),
+    ];
+    for dir in candidates.into_iter().flatten() {
+        let path = dir.join(name);
+        if path.as_os_str().len() <= SOCKET_PATH_MAX {
+            return Ok(path);
+        }
+    }
+    anyhow::bail!(
+        "the Codex TUI proxy socket {} is {} bytes, past the {SOCKET_PATH_MAX} a Unix socket's path \
+         allows, and no shorter directory was found; set TMPDIR to a shorter one",
+        first.display(),
+        first.as_os_str().len()
+    )
 }
 
 #[cfg(windows)]
@@ -2754,6 +2790,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_tui_proxy_socket_moves_to_a_shorter_directory_when_tmpdir_is_too_long() {
+        let name = "marshal-codex-tui-00000000-0000-4000-8000-000000000000.sock";
+        let short = Path::new("/tmp/t");
+        assert_eq!(
+            tui_proxy_path(short, Some("/run/user/1000".into()), name).unwrap(),
+            short.join(name)
+        );
+        let long = PathBuf::from(format!("/home/someone/{}", "x".repeat(60)));
+        assert!(long.join(name).as_os_str().len() > SOCKET_PATH_MAX);
+        assert_eq!(
+            tui_proxy_path(&long, Some("/run/user/1000".into()), name).unwrap(),
+            Path::new("/run/user/1000").join(name)
+        );
+        assert_eq!(
+            tui_proxy_path(&long, None, name).unwrap(),
+            Path::new("/tmp").join(name)
+        );
+        // Nowhere it fits: an error that says why, instead of a bridge that
+        // exits unexplained.
+        let huge = "y".repeat(120);
+        let error = tui_proxy_path(&long, None, &huge).unwrap_err().to_string();
+        assert!(
+            error.contains("past the") && error.contains("set TMPDIR"),
+            "{error}"
+        );
+    }
     use marshal_entities::{HostInfo, MessageId, MessageReadId, ROOM_MAIL_WINDOW_MS};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::{accept_async, connect_async};
