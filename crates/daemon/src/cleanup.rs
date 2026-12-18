@@ -649,7 +649,13 @@ fn sweep_once(
 
     for id in to_delete {
         log::info!("[cleanup] DELing abandoned session {}", id);
-        if let Err(e) = ctx.del_by_id(Session::ENTITY_NAME_STATIC, &id) {
+        // Under the Session write lock (MAR-136): a setter that read the row
+        // before this reap can't write it back after.
+        let deleted = {
+            let _writes = marshal_entities::lock_session_writes();
+            ctx.del_by_id(Session::ENTITY_NAME_STATIC, &id)
+        };
+        if let Err(e) = deleted {
             log::warn!("[cleanup] del session {} failed: {}", id, e);
             continue;
         }
