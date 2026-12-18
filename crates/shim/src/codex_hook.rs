@@ -1268,12 +1268,39 @@ mod tests {
         );
     }
 
+    /// Accept one connection on `listener`, or panic within `limit`: a client
+    /// that can't connect (no loopback, say) fails the test in seconds instead
+    /// of leaving this thread in `accept` and its test hung (MAR-126).
+    fn accept_within(
+        listener: &std::net::TcpListener,
+        limit: std::time::Duration,
+    ) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no client connected within {limit:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    }
+
     /// Serve one hook request with `reply`, after reading all of it.
     fn one_reply(reply: &'static str) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept_within(&listener, std::time::Duration::from_secs(10));
             let mut got = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
@@ -1459,7 +1486,7 @@ mod tests {
         let authority = listener.local_addr().unwrap().to_string();
         let expected = format!("Host: {authority}\r\n");
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept_within(&listener, std::time::Duration::from_secs(10));
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                 .unwrap();
