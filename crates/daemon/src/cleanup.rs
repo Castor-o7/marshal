@@ -923,6 +923,7 @@ mod tests {
             acks_pushes: None,
             shim_version: None,
             shim_commit: None,
+            waiter_unreachable_since: None,
             harness: None,
             identity: None,
         };
