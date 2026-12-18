@@ -104,8 +104,12 @@ A hook request that registers a session the daemon didn't have leaves one line (
 
 In plain mode nothing on the hook port is checked (MAR-116): the operator, host and cwd in that
 line are what the request declared, not facts, and the peer address is the only part the daemon
-saw for itself. Under `--tls` the hook listener sits behind the TLS front on loopback, so PEER is
-`127.0.0.1` and the pairing name is what identifies the machine.
+saw for itself. A request that reaches the hook listener through a front (the plain front on 6155,
+or either TLS front under `--tls`) is named by the client's address all the same (MAR-133): the
+front removes any `X-Marshal-Peer` the client sent and sets its own, and the hook listener believes
+that header only from a loopback peer, so another machine can't name an address it isn't. A
+process on the daemon's host could, as it could post anything else there. Under `--tls` the
+pairing name still says which machine it is.
 
 So `journalctl --user -u marshal-daemon | grep 'from 192.0.2.7:'` says whether an address
 connected, when, for how long and as which session, and which sessions its hooks added.
@@ -141,8 +145,8 @@ Honest, and each with where it closes.
   front on 6155 (MAR-122). Hook requests come with every tool call, so they aren't logged one by
   one; a refused one is (an `Origin`, a 401, a failed TLS handshake), and so is one that registers a
   new session (MAR-127, above). In plain mode, with no tokens, a device that reached either port
-  could post hooks for a session it had already registered, unrecorded. Through the front, the hook
-  listener sees the front's loopback address, not the client's, so the new-session line names
-  `127.0.0.1` for those until the front passes the client's address on; the token is what it checks.
+  could post hooks for a session it had already registered, unrecorded. Through a front, the hook
+  listener takes the client's address from the front's `X-Marshal-Peer`, believed only from
+  loopback (MAR-133); the token is what it checks.
 - **Not yet run outside loopback tests**: no IPv6 run, no Windows run of TLS or pairing, not yet on
   Murph with a real paired machine.
