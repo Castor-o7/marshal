@@ -28,7 +28,7 @@ import {
   sendMessage,
   setLastActivityAt,
   registerSessionCommand,
-  deleteSessionCommand,
+  leaveSessionCommand,
   isMissingCommand,
   setSessionStatus,
   type BroadcastMessageResult,
@@ -382,18 +382,18 @@ export class MarshalDaemon {
     });
   }
 
-  /** Remove `item`'s row with DeleteSession (MAR-142), in order after any
-   *  RegisterSession on this connection; a raw DEL for an old daemon. */
+  /** Leave `item`'s row with LeaveSession (MAR-142, MAR-143), in order after
+   *  any RegisterSession on this connection; a raw DEL for an old daemon. */
   private emitDel(item: SessionItem): Promise<unknown> {
-    const deleting = this.send(deleteSessionCommand(item.id)).catch((error: unknown) => {
-      if (isMissingCommand(error, "DeleteSession")) this.client.sendEvent(this.event(item, "DEL"));
+    const deleting = this.send(leaveSessionCommand(item.id)).catch((error: unknown) => {
+      if (isMissingCommand(error, "LeaveSession")) this.client.sendEvent(this.event(item, "DEL"));
     });
     this.deleting.add(deleting);
     void deleting.finally(() => this.deleting.delete(deleting));
     return deleting;
   }
 
-  /** DeleteSession commands not yet answered, which `stop` waits for. */
+  /** LeaveSession commands not yet answered, which `stop` waits for. */
   private readonly deleting = new Set<Promise<unknown>>();
 
   private event(item: SessionItem, changeType: "SET" | "DEL"): MEvent {

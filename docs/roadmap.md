@@ -889,7 +889,7 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   daemon's fields (`update_registered_session`), instead of a raw SET. Done when: each plugin registers,
   on every turn and every reconnect, through `RegisterSession`, falling back to a raw SET only on
   "Command handler not found" from an older daemon (as the shim does), and leaves through a command
-  (`DeleteSession`, or MAR-143's `LeaveSession` once it lands) so the leave can't overtake the
+  (MAR-143's `LeaveSession`, a raw DEL only for an older daemon) so the leave can't overtake the
   registration; `stop` waits up to a second for the leave's answer before closing; and a test per
   plugin against the real daemon cuts the connection and shows `currentTaskAt`, which the daemon
   stamps, survives the reconnect (it came back empty before). `current_task` itself was never lost

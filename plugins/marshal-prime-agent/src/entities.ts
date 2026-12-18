@@ -210,11 +210,14 @@ export function registerSessionCommand(session: SessionItem): MarshalCommand<voi
   return { commandId: "RegisterSession", command: { session } };
 }
 
-/** Remove a roster row as a command (MAR-142): commands run in order on a
- *  connection, so a raw DEL event can't overtake the RegisterSession before it
- *  and leave the row behind, as the Rust shim found. */
-export function deleteSessionCommand(id: string): MarshalCommand<unknown> {
-  return { commandId: "DeleteSession", command: { id } };
+/** Leave the roster as a command (MAR-142, with MAR-143's `LeaveSession`):
+ *  the daemon deletes the caller's own row through `sessions::delete` under
+ *  the Session write lock and releases its binding. Commands run in order on a
+ *  connection, so the leave can't overtake the RegisterSession before it and
+ *  leave the row behind, as a raw DEL event could. An id with no row is a
+ *  no-op, so a retry is safe. */
+export function leaveSessionCommand(id: string): MarshalCommand<unknown> {
+  return { commandId: "LeaveSession", command: { id } };
 }
 
 /** What a daemon from before a command answers, so the caller can fall back to

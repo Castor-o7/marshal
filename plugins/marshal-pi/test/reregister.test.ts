@@ -107,6 +107,10 @@ test.skipIf(!process.env.MARSHAL_DAEMON_BIN)("a field the daemon writes survives
 
     expect(row()?.currentTask).toBe("fixing MAR-142");
     expect(row()?.currentTaskAt).toBe(stamped);
+
+    // Leaving goes through LeaveSession (MAR-143), after the registration.
+    plugin.deregisterSession(S);
+    await until("the row to leave", () => row() === undefined);
   } finally {
     await plugin.stop();
     await observer.stop();
