@@ -368,13 +368,7 @@ pub fn apply(dir: &Path, ctx: &MykoServerContext) {
     // have put the row back; only ever by the id resolved at the first refresh.
     for id in &plan.held {
         if ids.contains(id) {
-            // Under the Session write lock (MAR-136), so a setter that read
-            // the row before this can't write it back after.
-            let deleted = {
-                let _writes = marshal_entities::lock_session_writes();
-                ctx.del_by_id(Session::ENTITY_NAME_STATIC, id)
-            };
-            match deleted {
+            match crate::sessions::delete(ctx, id) {
                 Ok(()) => {
                     log::warn!("[controls] forgot session {id} at the operator's request");
                     crate::auth::session_binding::release(id);

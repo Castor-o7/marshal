@@ -150,12 +150,8 @@ fn a_setter_that_races_a_forget_never_brings_the_row_back() {
                 }
             })
         };
-        // As the daemon's reap and forget do.
-        {
-            let _writes = marshal_entities::lock_session_writes();
-            ctx.del_by_id(Session::ENTITY_NAME_STATIC, &id)
-                .expect("delete");
-        }
+        // The daemon's reap and forget delete through this.
+        daemon::sessions::delete(&ctx, &id).expect("delete");
         stop.store(true, Ordering::Relaxed);
         setter.join().unwrap();
         assert!(
