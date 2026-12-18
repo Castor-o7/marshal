@@ -642,6 +642,55 @@ mod tests {
     }
 
     #[test]
+    fn a_delete_and_a_revoke_release_a_binding_once_between_them() {
+        // MAR-141 beside MAR-138: an allowed DeleteSession releases the
+        // binding, so the revoke sweep no longer lists it; a second release
+        // is a no-op and keeps who held it for succession.
+        let binding = SessionBinding::new(AllowAll, None);
+        let mut laptop = identity("laptop");
+        laptop.principal.issuer = crate::pairing::ISSUER.into();
+        laptop.principal.kind = PrincipalKind::Agent;
+        for id in ["deleted", "revoked"] {
+            assert!(
+                binding
+                    .authorize(&laptop, command("RegisterSession", &register(id)))
+                    .is_ok()
+            );
+        }
+        assert!(
+            binding
+                .authorize(
+                    &laptop,
+                    command("DeleteSession", &json!({ "id": "deleted" }))
+                )
+                .is_ok()
+        );
+        let unpaired = |_: &str| false;
+        assert_eq!(
+            binding.table().held_by_unpaired(unpaired),
+            vec![(Arc::from("revoked"), "laptop".to_string())],
+            "the deleted session left nothing for the revoke to release"
+        );
+        assert!(!binding.table().release("deleted"), "released once already");
+        assert_eq!(
+            binding.table().owner_or_former("deleted").as_deref(),
+            Some(principal_key(&laptop.principal).as_str()),
+            "the first release's record stands"
+        );
+        // The revoke's release, then a late delete from the same machine:
+        // refused, since it holds nothing now (its token is refused anyway).
+        assert!(binding.table().release("revoked"));
+        assert!(binding.table().held_by_unpaired(unpaired).is_empty());
+        assert_eq!(
+            binding.authorize(
+                &laptop,
+                command("DeleteSession", &json!({ "id": "revoked" }))
+            ),
+            Err(AuthError::Forbidden)
+        );
+    }
+
+    #[test]
     fn a_principal_deletes_only_the_sessions_it_holds() {
         // MAR-141: myko's generated DeleteSession / DeleteSessions.
         let binding = SessionBinding::new(AllowAll, None);
