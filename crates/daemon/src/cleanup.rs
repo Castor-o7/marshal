@@ -145,7 +145,9 @@ fn remote_grace(value: Option<&str>) -> Duration {
 }
 
 /// A host name to compare: lower case, without a trailing dot or `.local`.
-fn bare_host(name: &str) -> String {
+/// A host name without case or a `.local` suffix, for comparing.
+#[must_use]
+pub fn bare_host(name: &str) -> String {
     let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
     name.strip_suffix(".local").unwrap_or(&name).to_owned()
 }

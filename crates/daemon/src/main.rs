@@ -204,6 +204,8 @@ async fn main() -> Result<()> {
         }
         _ => {}
     }
+    // Filled under --tls, and installed once the server exists (MAR-145).
+    let mut legacy_check: Option<(daemon::pairing::Store, String)> = None;
     let auth_provider = if tls {
         let config_dir = daemon::pairing::config_dir().ok_or_else(|| {
             anyhow::anyhow!(
@@ -229,11 +231,24 @@ async fn main() -> Result<()> {
             subject: daemon::pairing::LOCAL_NAME.into(),
             kind: myko_auth::PrincipalKind::Agent,
         };
-        let binding = Arc::new(daemon::auth::session_binding::SessionBinding::new(
-            daemon::pairing::AllowAll,
-            Some(&local),
-        ));
+        // MAR-145: who holds each session is kept beside the pairing store and
+        // read back here, before either listener serves a request, so a
+        // restart doesn't let another principal claim a surviving session.
+        let bindings_file = store
+            .dir()
+            .join(daemon::auth::session_binding::BINDINGS_FILE);
+        let binding = Arc::new(
+            daemon::auth::session_binding::SessionBinding::new(
+                daemon::pairing::AllowAll,
+                Some(&local),
+            )
+            .persisted_in(&bindings_file),
+        );
         binding.install();
+        legacy_check = Some((
+            store.clone(),
+            daemon::auth::session_binding::principal_key(&local),
+        ));
         let provider = myko_auth::MykoAuthProvider::new(
             Arc::new(daemon::pairing::PairingAuthenticator::new(store)),
             binding,
@@ -329,6 +344,28 @@ async fn main() -> Result<()> {
     };
 
     let server = builder.build();
+    if let Some((store, local_key)) = legacy_check {
+        let ctx = server.ctx();
+        let this_host = gethostname::gethostname().into_string().unwrap_or_default();
+        daemon::auth::session_binding::install_legacy_check(move |sid| {
+            use hyphae::{Gettable as _, Materialize as _};
+            use myko::core::item::Eventable as _;
+            let item = ctx
+                .registry
+                .get(marshal_entities::Session::ENTITY_NAME_STATIC)?
+                .get(&Arc::<str>::from(sid))
+                .materialize()
+                .get()?;
+            let row = myko::utils::downcast_item::<marshal_entities::Session>(&item)?;
+            let paired = store.names().unwrap_or_default();
+            Some(daemon::auth::session_binding::legacy_holder(
+                row.host.as_ref().map(|h| h.name.as_str()),
+                &this_host,
+                &paired,
+                &local_key,
+            ))
+        });
+    }
 
     // Bind the Session filter to the real durable persister now that the
     // builder has constructed it. In ephemeral mode there is none and the

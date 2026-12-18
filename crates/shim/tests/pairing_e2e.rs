@@ -150,6 +150,7 @@ struct Rig {
     dir: tempfile::TempDir,
     ws: u16,
     hook: u16,
+    myko: u16,
     child: Option<Child>,
     fingerprint: String,
     /// Extra environment for the daemon (MAR-88's allowances).
@@ -192,6 +193,7 @@ impl Rig {
             dir,
             ws: 0,
             hook: 0,
+            myko: 0,
             child: None,
             fingerprint: String::new(),
             env: env
@@ -209,9 +211,19 @@ impl Rig {
 
     /// Start (again) with `flags`. False if it exited instead of listening.
     fn restart(&mut self, flags: &[&str]) -> bool {
+        self.start_on(flags, None)
+    }
+
+    /// Stop and start again on the same ports, so a paired machine's files,
+    /// which name the daemon's address, still reach it.
+    fn restart_on_same_ports(&mut self, flags: &[&str]) -> bool {
+        self.start_on(flags, Some((self.ws, self.hook, self.myko)))
+    }
+
+    fn start_on(&mut self, flags: &[&str], ports: Option<(u16, u16, u16)>) -> bool {
         self.stop();
         for _ in 0..5 {
-            let (ws, hook, myko) = (free_port(), free_port(), free_port());
+            let (ws, hook, myko) = ports.unwrap_or_else(|| (free_port(), free_port(), free_port()));
             let log = std::fs::File::create(self.log_path()).unwrap();
             let mut child = self
                 .daemon_cmd(flags)
@@ -242,6 +254,7 @@ impl Rig {
             if up && !exited(&mut child) && !log.contains("in use") {
                 self.ws = ws;
                 self.hook = hook;
+                self.myko = myko;
                 self.child = Some(child);
                 if tls {
                     let fp = self.state().join("tls/fingerprint");
@@ -975,4 +988,148 @@ fn unpairing_drops_the_machines_sessions_at_once_and_pairing_again_finds_their_m
         rig.log()
     );
     assert!(on_roster("laptop-session"), "{}", text(&roster_of(&rig)));
+}
+
+/// MAR-145: the rig for a restart: --tls, sessions kept in a file, a machine
+/// paired as `laptop`, and a session it parked by a hook alone.
+fn parked_on_a_paired_machine() -> Rig {
+    let rig = Rig::start_with(&["--tls"], &[("MARSHAL_PERSIST", "file")]);
+    std::fs::create_dir_all(rig.dir.path().join("work")).unwrap();
+    let code = rig.pair_code("laptop");
+    let out = rig.remote_shim(None, &["pair", &code]).output().unwrap();
+    assert!(out.status.success(), "pair: {}", text(&out));
+    let parked = rig.hook(rig.remote_shim(None, &[]), "session-start", "parked");
+    assert!(parked.status.success(), "session-start: {}", text(&parked));
+    assert!(
+        wait_until(Duration::from_secs(10), || text(&roster_of(&rig))
+            .contains("parked")),
+        "the parked session never showed"
+    );
+    rig
+}
+
+/// A host session posing as the laptop's parked session is refused, and the
+/// laptop's own hook for it is accepted: the end of the 12-18 rehearsal's
+/// sequence, which before MAR-145 ended the other way round.
+fn host_refused_and_owner_accepted(rig: &Rig) {
+    assert!(
+        text(&roster_of(rig)).contains("parked"),
+        "the parked session didn't survive the restart"
+    );
+    let mut poser = rig.local_shim(&[]);
+    poser.env("MARSHAL_HOST", "laptop");
+    let posed = rig.hook(poser, "prompt-submit", "parked");
+    assert!(
+        text(&posed).contains("belongs to another machine"),
+        "the host took the laptop's session after a restart: {}\ndaemon log:\n{}",
+        text(&posed),
+        rig.log()
+    );
+    let owner = rig.hook(rig.remote_shim(None, &[]), "prompt-submit", "parked");
+    assert!(
+        owner.status.success() && !text(&owner).contains("belongs to another machine"),
+        "the laptop was refused its own session after a restart: {}\ndaemon log:\n{}",
+        text(&owner),
+        rig.log()
+    );
+}
+
+#[test]
+fn who_holds_a_session_survives_a_restart() {
+    let Some(_) = daemon_bin() else {
+        return;
+    };
+    let mut rig = parked_on_a_paired_machine();
+    let bindings = rig.state().join("pairing/bindings");
+    let kept = std::fs::read_to_string(&bindings).unwrap();
+    assert!(
+        kept.contains("held\tparked\tmarshal-pairing\tlaptop"),
+        "{kept}"
+    );
+    assert!(
+        !kept.contains(
+            &std::fs::read_to_string(rig.home().join("config/marshal/local-token"))
+                .unwrap()
+                .trim()
+                .to_string()
+        )
+    );
+    assert!(
+        rig.restart_on_same_ports(&["--tls"]),
+        "restart:\n{}",
+        rig.log()
+    );
+    assert!(rig.log().contains("session holders"), "{}", rig.log());
+    host_refused_and_owner_accepted(&rig);
+}
+
+#[test]
+fn a_session_from_before_the_bindings_goes_to_the_machine_its_row_names() {
+    let Some(_) = daemon_bin() else {
+        return;
+    };
+    let mut rig = parked_on_a_paired_machine();
+    rig.stop();
+    // The first start after MAR-145: the row is there, nobody is known to hold it.
+    std::fs::remove_file(rig.state().join("pairing/bindings")).unwrap();
+    assert!(
+        rig.restart_on_same_ports(&["--tls"]),
+        "restart:\n{}",
+        rig.log()
+    );
+    assert!(
+        rig.log().contains("no session bindings file"),
+        "{}",
+        rig.log()
+    );
+    host_refused_and_owner_accepted(&rig);
+}
+
+#[test]
+fn an_unreadable_bindings_file_is_said_and_the_daemon_still_starts() {
+    let Some(_) = daemon_bin() else {
+        return;
+    };
+    let mut rig = parked_on_a_paired_machine();
+    rig.stop();
+    std::fs::write(
+        rig.state().join("pairing/bindings"),
+        "not a bindings file\n",
+    )
+    .unwrap();
+    assert!(
+        rig.restart_on_same_ports(&["--tls"]),
+        "restart:\n{}",
+        rig.log()
+    );
+    assert!(rig.log().contains("can't be parsed"), "{}", rig.log());
+    host_refused_and_owner_accepted(&rig);
+}
+
+#[test]
+fn a_machine_revoked_while_the_daemon_was_down_loses_its_sessions_on_the_first_sweep() {
+    let Some(_) = daemon_bin() else {
+        return;
+    };
+    let mut rig = parked_on_a_paired_machine();
+    rig.stop();
+    let out = rig.daemon_cmd(&["unpair", "laptop"]).output().unwrap();
+    assert!(out.status.success(), "unpair: {}", text(&out));
+    assert!(
+        rig.restart_on_same_ports(&["--tls"]),
+        "restart:\n{}",
+        rig.log()
+    );
+    assert!(
+        wait_until(Duration::from_secs(15), || !text(&roster_of(&rig))
+            .contains("parked")),
+        "the revoked machine's session stayed\ndaemon log:\n{}",
+        rig.log()
+    );
+    assert!(
+        rig.log()
+            .contains("[cleanup] dropped session parked: its machine laptop's pairing was revoked"),
+        "{}",
+        rig.log()
+    );
 }

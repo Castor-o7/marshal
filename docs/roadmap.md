@@ -902,3 +902,25 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `SessionBinding` sees the principal on every write, so a refused write to another's row can say who
   tried, one line per writer per minute through MAR-127's limiter. Tied to turning on TLS and pairing;
   plain mode can't do it (threat model).
+- [ ] **MAR-145: Who holds each session survives a daemon restart.** From the 12-18 TLS and pairing rehearsal,
+  which showed MAR-83's gap happening: after a restart, before a parked remote session's next hook, a host
+  session posing as it was accepted, and the owner's own hook was then refused. lucid-stag made it a blocker for
+  turning TLS on. Done when:
+  - the binding table (holders, and the released ones succession remembers) is written to
+    `<state>/pairing/bindings` after every claim and release, owner-only, by rename, with session ids and
+    principal keys only;
+  - it's read before either listener serves a request, and an unreadable or unparsable file is a loud
+    journal line and "no holders known", never a refusal to start;
+  - a failed write is said, and the next change writes the whole table;
+  - a row with no known holder can be claimed only by the paired machine its host names (case and `.local`
+    aside) or, if the host is this one, the local principal, and otherwise by nobody until it's forgotten;
+  - a machine unpaired while the daemon was down loses its sessions on MAR-138's first pass;
+  - the threat model says what the file holds and reveals.
+
+  Tested against the built daemon, each test failing without the fix:
+  - the rehearsal's sequence (host refused, owner accepted);
+  - the first start with no file;
+  - an unreadable file;
+  - revoked while down.
+
+  Plus unit tests of the format, the legacy rule and a healed failed write.
