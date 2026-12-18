@@ -145,8 +145,9 @@ pub fn harness_argv(harness: &str) -> Result<Vec<String>> {
 }
 
 /// Settings passed from the launcher's environment to any target. None is a secret.
-/// `MARSHAL_BASE_URL` is the daemon's hook listener when it isn't on port 6156 of
-/// the launch address's host. It travels with the launch address, and a
+/// `MARSHAL_BASE_URL` is the daemon's hook listener when it isn't where the shim
+/// would derive it from the launch address ([`address::hook_target`]). It travels
+/// with the launch address, and a
 /// non-local adapter is refused a loopback one ([`address::check_hook_base_for_adapter`]).
 /// `RUST_LOG`, set only when the launcher's caller sets it, is the agent's shim log
 /// level, so a launch that never joins can show the shim's connect errors.
