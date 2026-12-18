@@ -965,3 +965,7 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
 
   Tested by `hook_inbox_order`: a 25-message burst reads 1–20 then 21–25, twenty standing offers don't hide 21–25,
   and a history read stays newest first. All three fail on the old code.
+- [ ] **MAR-150: Session.agent_pid, the agent's own pid beside the shim's.** From the 0xF triage (D18; chipper-chipmunk
+  finding 7): `pid` is the shim's, a leaf, so a consumer measuring the agent's effort read the wrong process. Done when:
+  the shim declares its parent's pid as `agent_pid` when it registers; both rosters show it, "unknown" for a shim from
+  before this or a hook-only session; a setter leaves it alone; an old shim's re-registration clears it.

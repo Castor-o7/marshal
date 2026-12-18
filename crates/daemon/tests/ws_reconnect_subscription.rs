@@ -166,6 +166,7 @@ fn session_set_event(id: &str) -> MEvent {
         channels_enabled: None,
         acks_pushes: None,
         current_task_at: None,
+        agent_pid: None,
         shim_version: None,
         shim_commit: None,
         waiter_unreachable_since: None,

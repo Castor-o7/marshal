@@ -5,6 +5,7 @@
 //!   status, and ignores a client's own `current_task_at`.
 //! - A registration records the shim's declared version and commit, and a later one from a shim
 //!   that declares none leaves them unknown rather than keeping the old ones.
+//! - MAR-150: likewise the agent's pid (`agent_pid`), kept beside the shim's own `pid`.
 
 use std::sync::Arc;
 
@@ -55,6 +56,7 @@ fn session(id: &str) -> Session {
         channels_enabled: None,
         acks_pushes: None,
         current_task_at: None,
+        agent_pid: None,
         shim_version: None,
         shim_commit: None,
         waiter_unreachable_since: None,
@@ -205,6 +207,44 @@ fn the_shim_s_version_is_recorded_and_an_old_shim_s_is_unknown() {
         marshal_entities::shim_shown(&s),
         serde_json::json!({"version": "unknown", "commit": "unknown"})
     );
+}
+
+/// MAR-150: the agent's pid, as the shim declared it, is kept beside the shim's own; a setter
+/// leaves it alone; a shim from before MAR-150 leaves it unknown; and it's `agentPid` on the wire.
+#[test]
+fn the_agent_s_pid_is_recorded_beside_the_shim_s_and_an_old_shim_s_is_unknown() {
+    let ctx = setup();
+    let mut new_shim = session("s");
+    new_shim.pid = 4648;
+    new_shim.agent_pid = Some(4574);
+    register(&ctx, new_shim.clone());
+    let s = row(&ctx, "s");
+    assert_eq!((s.pid, s.agent_pid), (4648, Some(4574)));
+    assert_eq!(
+        marshal_entities::agent_pid_shown(&s),
+        serde_json::json!(4574)
+    );
+    let wire = serde_json::to_value(&new_shim).unwrap();
+    assert_eq!(wire["agentPid"], serde_json::json!(4574));
+    assert_eq!(wire["pid"], serde_json::json!(4648));
+
+    // A status set on the row doesn't touch it.
+    set_status(&ctx, "s", Some("RAL-1"));
+    assert_eq!(row(&ctx, "s").agent_pid, Some(4574));
+
+    // Re-registered by a shim from before MAR-150, which sends none: unknown, not the old pid,
+    // and a row without one deserializes.
+    register(&ctx, session("s"));
+    let s = row(&ctx, "s");
+    assert_eq!(s.agent_pid, None);
+    assert_eq!(
+        marshal_entities::agent_pid_shown(&s),
+        serde_json::json!("unknown")
+    );
+    let mut old_wire = serde_json::to_value(&s).unwrap();
+    old_wire.as_object_mut().unwrap().remove("agentPid");
+    let back: Session = serde_json::from_value(old_wire).expect("an old row");
+    assert_eq!(back.agent_pid, None);
 }
 
 /// The plugins (pi, opencode, prime-agent) send `{id, currentTask}` under the id
