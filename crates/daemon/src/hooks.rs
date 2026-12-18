@@ -925,7 +925,12 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
         harness: None,
         identity: None,
     };
-    if let Err(e) = cmd_ctx.emit_del(&stub) {
+    // Under the Session write lock (MAR-136): a setter can't put it back.
+    let deleted = {
+        let _writes = marshal_entities::lock_session_writes();
+        cmd_ctx.emit_del(&stub)
+    };
+    if let Err(e) = deleted {
         log::warn!("[hook] session-end DEL failed for {sid}: {e:?}");
     } else {
         // MUS-3: an ended session can be taken over by its successor.
