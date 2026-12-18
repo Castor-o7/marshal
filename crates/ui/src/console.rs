@@ -16,8 +16,8 @@
 use leptos::prelude::*;
 use marshal_entities::{
     BroadcastMessage, BroadcastMessageResult, GetAllRooms, GetAllSessions, HostInfo, JoinRoom,
-    JoinRoomResult, LivePushStatus, RoomId, SendMessage, SendMessageResult, Session, SessionId,
-    WakeStatus,
+    JoinRoomResult, LeaveSession, LivePushStatus, RegisterSession, RoomId, SendMessage,
+    SendMessageResult, Session, SessionId, SetSessionLastActivityAt, WakeStatus,
 };
 use myko::client::MykoClient;
 use myko::wire::event::{MEvent, MEventType};
@@ -91,22 +91,58 @@ impl Console {
         }
     }
 
-    /// SET the roster row (register / heartbeat / self-heal — idempotent).
+    /// Put the roster row up (go online, a name change, a reconnect, or the
+    /// heartbeat finding it gone), through `RegisterSession` (MAR-143), which
+    /// writes under the daemon's Session write lock and keeps the fields the
+    /// daemon writes. A daemon without it gets the raw SET it always had.
     fn register(&self) {
-        let _ = self.client.send_event(MEvent::from_item(
-            &self.session(),
-            MEventType::SET,
-            SOURCE_ID,
-        ));
+        let session = self.session();
+        let cell = self
+            .client
+            .send_command::<RegisterSession, ()>(&RegisterSession {
+                session: session.clone(),
+            });
+        let client = self.client.clone();
+        on_answer(cell, move |answer| {
+            if answer.is_err_and(|e| e == "Command handler not found: RegisterSession") {
+                let _ = client.send_event(MEvent::from_item(&session, MEventType::SET, SOURCE_ID));
+            }
+        });
     }
 
-    /// DEL the roster row (leave the roster).
+    /// Keep the row fresh (MAR-143): one field through the daemon's locked
+    /// setter, not the whole row every 5 s, which put back whatever the daemon
+    /// had written to it since. A row that's gone (reaped, or a daemon
+    /// restart) is registered again.
+    fn heartbeat(&self) {
+        let cell =
+            self.client
+                .send_command::<SetSessionLastActivityAt, ()>(&SetSessionLastActivityAt {
+                    id: self.as_session(),
+                    last_activity_at: Some(js_sys::Date::now() as i64),
+                });
+        let console = self.clone();
+        on_answer(cell, move |answer| {
+            if answer.is_err_and(|e| e.ends_with("not found")) {
+                console.register();
+            }
+        });
+    }
+
+    /// Take the row off the roster through `LeaveSession` (MAR-143), which
+    /// deletes it under the daemon's Session write lock and drops its offers.
+    /// A daemon without it gets the raw DEL it always had.
     fn deregister(&self) {
-        let _ = self.client.send_event(MEvent::from_item(
-            &self.session(),
-            MEventType::DEL,
-            SOURCE_ID,
-        ));
+        let session = self.session();
+        let cell = self.client.send_command::<LeaveSession, ()>(&LeaveSession {
+            id: session.id.clone(),
+        });
+        let client = self.client.clone();
+        on_answer(cell, move |answer| {
+            if answer.is_err_and(|e| e == "Command handler not found: LeaveSession") {
+                let _ = client.send_event(MEvent::from_item(&session, MEventType::DEL, SOURCE_ID));
+            }
+        });
     }
 
     /// Opt in to participate: stamp connect time and go online. The root effect
@@ -162,11 +198,33 @@ pub fn provide_console() {
     set_interval(
         move || {
             if c_hb.online.get_untracked() && connected.get_untracked() {
-                c_hb.register();
+                c_hb.heartbeat();
             }
         },
         Duration::from_secs(5),
     );
+}
+
+/// Run `then` once with a command's answer.
+fn on_answer(
+    cell: hyphae::Cell<Option<Result<(), String>>, hyphae::CellImmutable>,
+    then: impl Fn(Result<(), String>) + Send + Sync + 'static,
+) {
+    use hyphae::{Gettable as _, Signal, Watchable as _};
+    if let Some(answer) = cell.get() {
+        then(answer);
+        return;
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let guard = cell.subscribe(move |signal| {
+        if let Signal::Value(value) = signal
+            && let Some(answer) = (**value).clone()
+            && !done.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            then(answer);
+        }
+    });
+    cell.own(guard);
 }
 
 /// Read the console from context. Panics only if `provide_console()` wasn't
