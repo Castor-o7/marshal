@@ -186,6 +186,7 @@ pub async fn run(target: Target, body: String) -> Result<()> {
         // A one-shot terminal send takes no pushes and embeds no agent.
         acks_pushes: None,
         current_task_at: None,
+        agent_pid: None,
         shim_version: Some(crate::SHIM_VERSION.to_string()),
         shim_commit: crate::shim_commit(),
         waiter_unreachable_since: None,
@@ -292,6 +293,7 @@ mod tests {
             channels_enabled: None,
             acks_pushes: None,
             current_task_at: None,
+            agent_pid: None,
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,

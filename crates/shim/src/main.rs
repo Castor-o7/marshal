@@ -492,6 +492,8 @@ async fn serve() -> Result<()> {
         // Claude, so the daemon can leave it unread until then.
         acks_pushes: (!is_codex).then_some(true),
         current_task_at: None,
+        // MAR-150: the agent's own pid, since `pid` is this shim's.
+        agent_pid: session_discovery::parent_pid(),
         shim_version: Some(SHIM_VERSION.to_string()),
         shim_commit: shim_commit(),
         waiter_unreachable_since: None,
@@ -2055,6 +2057,7 @@ mod tests {
                 channels_enabled: None,
                 acks_pushes: None,
                 current_task_at: None,
+                agent_pid: None,
                 shim_version: None,
                 shim_commit: None,
                 waiter_unreachable_since: None,

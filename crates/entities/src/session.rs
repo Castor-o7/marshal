@@ -79,6 +79,7 @@ mod tests {
             channels_enabled: None,
             acks_pushes: None,
             current_task_at: None,
+            agent_pid: None,
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
@@ -125,6 +126,7 @@ mod tests {
             channels_enabled: None,
             acks_pushes: None,
             current_task_at: None,
+            agent_pid: None,
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
@@ -170,6 +172,7 @@ mod tests {
             channels_enabled: None,
             acks_pushes: None,
             current_task_at: None,
+            agent_pid: None,
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
@@ -362,6 +365,14 @@ pub struct Session {
     /// for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acks_pushes: Option<bool>,
+
+    /// OS process id of the agent itself (claude, codex): the shim's parent, as the shim found it
+    /// when it registered (MAR-150). `pid` is the shim's own, a leaf with no children, so a
+    /// consumer measuring effort or CPU reads this one. Declared by the shim, on the shim's host.
+    /// `None` for a shim from before MAR-150, a session only the hooks registered, or a platform
+    /// where the shim can't tell: unknown, and the roster says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pid: Option<u32>,
 
     /// The version of the shim that registered this session (its
     /// `CARGO_PKG_VERSION`), so a roster shows which sessions run an older
@@ -667,6 +678,16 @@ pub fn shim_shown(session: &Session) -> serde_json::Value {
     })
 }
 
+/// What a roster says a session's agent pid is (MAR-150): the pid its shim declared for the agent,
+/// or `"unknown"` when none did (a shim from before MAR-150, a session only the hooks registered),
+/// so a consumer never mistakes the shim's own `pid` for the agent's.
+pub fn agent_pid_shown(session: &Session) -> serde_json::Value {
+    match session.agent_pid {
+        Some(pid) => serde_json::json!(pid),
+        None => serde_json::json!("unknown"),
+    }
+}
+
 /// When the status a registration brings was set (MAR-118): the prior row's stamp while the
 /// status is the same one, `now` for a new status, and none without one. A client's own value
 /// is never used, so a shim can't date its status.
@@ -763,6 +784,7 @@ mod status_age_tests {
             channels_enabled: None,
             acks_pushes: None,
             current_task_at: at,
+            agent_pid: None,
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
