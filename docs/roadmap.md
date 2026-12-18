@@ -12,6 +12,9 @@ Goal: bring the muster features the ignition-is-go team asked for into Marshal, 
 
 Everything else here supports those three, or follows them.
 
+Each pull request adds its own entry here. How they're merged when only this file conflicts is in
+[CONTRIBUTING.md](../CONTRIBUTING.md).
+
 ## Direction (operator, 2026-11-08, updated 2026-11-09)
 
 **Today's primary goal (operator, 2026-11-09):** Marshal gets muster's capabilities while staying
@@ -150,22 +153,14 @@ launcher.
   accepts a connection, and whether Claude Code has the MCP server and every hook in
   `plugins/marshal-shim/hooks/hooks.json` once each; it changes nothing, and exits non-zero on any
   failure.
-- [ ] **MAR-78: Goal 3: A terminal's tell is named as a terminal on its machine.** Found in MAR-70:
-  each `marshal-shim tell` sends from a short-lived terminal session with a throwaway nickname, so
-  recipients took it for a new peer. Done when: a message records its sender's kind and machine from
-  the sender's roster row at send time; the hook inbox, the live-push banner and the MCP messages view
-  name a terminal's message as "a terminal on <machine>" from that record, never from the body; a peer
-  can't pose as a terminal by writing the prefix; and a sender that changes kind later doesn't relabel
-  earlier mail, with tests through the real hook listener (#99).
-
-- [ ] **MAR-78: Goal 3: A terminal's tell is named as a terminal on its machine.** Found in MAR-70:
+- [x] **MAR-78: Goal 3: A terminal's tell is named as a terminal on its machine.** Found in MAR-70:
   a recipient saw each `tell` as "from gusty-dorado", a throwaway nickname that's new on every run,
   and took it for a peer. Done when: the daemon records the sender's kind and machine on each message
   from the sender's own roster row at send time (`Message::from_kind`, `from_machine`); the inbox, the
   live push and the MCP messages view name a terminal's message "a terminal on <machine>"; it's never
   derived from the body, and tests show a peer writing the terminal prefix is still named by its
   nickname, and a sender's later re-registration doesn't relabel what it sent. Until the gate
-  (MAR-24), kind and host are declared by the sender's client, like every roster field.
+  (MAR-24), kind and host are declared by the sender's client, like every roster field. (#99)
 
 ## Supporting: Claude delivery
 
@@ -255,12 +250,6 @@ launcher.
   the PR's head. Upstream has the same test, so the fix is its own commit, touching only
   `crates/shim/tests/claude_hook.rs`, for a later upstream PR if the operator wants one.
   Done (#67), merged in ea4299f.
-- [ ] **MAR-79: Design: two-phase delivery, so mail taken mid-turn isn't lost.** A Claude session's
-  background `claude-hook wait` acks mail when it hands it over, so the daemon marks it read while
-  Claude Code still holds it until the turn ends, and a crash or `/exit` in between loses it.
-  Design only. Done when: [two-phase-delivery.md](two-phase-delivery.md) sets out the gap and what's
-  already safe, proposes offer-then-confirm from the session's own transcript (and the smaller Codex
-  gap), and lists what changes, the tests it needs and the questions for the operator (#100).
 - [x] **MAR-82: Durability: Two-phase delivery for Claude sessions.** The build of MAR-79, with the
   operator's answers (2026-11-09): confirm "seen" from the session's own transcript; re-offer after
   6 h unconfirmed (at least once); Claude first, with Codex as its own story; built and proven on
@@ -289,14 +278,14 @@ launcher.
   session end and re-offered after 6 h, as for Claude; a plain `codex` with no bridge keeps today's
   behaviour unless such evidence exists for it too; and a live check kills Codex between its hook and
   the model, and the mail arrives once.
-- [ ] **MAR-79: Supporting: Design two-phase delivery, so mail taken mid-turn isn't lost.** Found in
+- [x] **MAR-79: Supporting: Design two-phase delivery, so mail taken mid-turn isn't lost.** Found in
   MAR-70 and MAR-73: a Claude session's background `claude-hook wait` takes a message as soon as it's
   sent, and the daemon records it read then, but Claude Code holds it until the turn ends. If the
   session crashes or exits first, the message is marked read and never seen. Muster has the same
   design. Done when: [two-phase-delivery.md](two-phase-delivery.md) proposes offering mail first and confirming it only at the
   session's next hook (or another way to know the model saw it), covering Claude and Codex, MAR-3's
   "never offered twice", restarts and succession (MAR-42), with what changes in the daemon and the
-  shim, for the watchman to take to Josh. Design only: no code.
+  shim, for the watchman to take to Josh. Design only: no code. (#100)
 - [ ] **MAR-108: Supporting: A broadcast wakes a parked session, as a DM does.** Rally 0xF triage 6,
   part 1. A broadcast was ambient: it never woke anyone or showed at a hook, so a session parked
   waiting missed it until someone read the room. Done when: a broadcast of the last hour
@@ -849,3 +838,12 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   UNREACHABLE when the link is down; without one (no session, a stale heartbeat, or a shim from before this) it still
   probes; the front's refusal for a connection that sends nothing stays, since it's what shows a port scan; a test
   renders against a listener that counts connections (none with a fresh heartbeat, one without), and it fails on main.
+- [ ] **MAR-135: The roadmap merges as a union.** From the night of 12-17: every Marshal PR appends its entry at the
+  end of `docs/roadmap.md`, so each merge put the others behind main (about fifteen roadmap-only merge-ins and
+  re-reads, lucid-stag's count). Tested: GitHub's merge button ignores `merge=union` (#154/#155); local git honours
+  it. Done when: `.gitattributes` gives `docs/roadmap.md merge=union`, so a merge-in, or a merge made locally and
+  pushed, keeps both appended entries; `scripts/ci/test_roadmap.py`, run by `check`, fails when a story's entry
+  appears twice (what a union merge does to an entry both sides edited), with no exceptions: MAR-78 and MAR-79 were
+  already twice, and each keeps the text its closing PR wrote (#99, #100), the one Rally verified; and the watchman's trial of merging locally when only the
+  roadmap conflicts is written in CONTRIBUTING.md, with `scripts/local_merge_check.py` to check that such a merge is
+  the pull request's diff and nothing else, tested on a union merge, one with an extra line, and a wrong head.
