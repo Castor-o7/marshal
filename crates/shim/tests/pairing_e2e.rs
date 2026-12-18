@@ -8,28 +8,14 @@
 mod support;
 
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
-
-use support::SHIM;
 
 /// The daemon binary beside the shim, if this test run built it. `cargo test
 /// -p marshal-shim` alone (the Windows job) doesn't, and then these tests
 /// skip; the workspace run does, and they run there.
-fn daemon_bin() -> Option<PathBuf> {
-    let bin =
-        Path::new(SHIM).with_file_name(format!("marshal-daemon{}", std::env::consts::EXE_SUFFIX));
-    if bin.exists() {
-        Some(bin)
-    } else {
-        eprintln!(
-            "skipped: {} isn't built (run the workspace tests)",
-            bin.display()
-        );
-        None
-    }
-}
+use support::daemon_bin;
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -215,7 +201,8 @@ impl Rig {
         };
         assert!(
             rig.restart(flags),
-            "marshal-daemon {flags:?} didn't come up"
+            "marshal-daemon {flags:?} didn't come up\ndaemon log:\n{}",
+            rig.log()
         );
         rig
     }
@@ -243,6 +230,11 @@ impl Rig {
                 exited(&mut child) || TcpStream::connect(("127.0.0.1", probe)).is_ok()
             });
             if exited(&mut child) {
+                // Another test can take a port between `free_port` and the
+                // bind, and the daemon then exits: try new ports.
+                if self.log().contains("in use") {
+                    continue;
+                }
                 return false;
             }
             std::thread::sleep(Duration::from_millis(300));

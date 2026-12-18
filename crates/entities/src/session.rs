@@ -82,6 +82,7 @@ mod tests {
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
+            last_heard_at: None,
             harness: None,
             identity: None,
         };
@@ -127,6 +128,7 @@ mod tests {
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
+            last_heard_at: None,
             harness: None,
             identity: None,
         };
@@ -171,6 +173,7 @@ mod tests {
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
+            last_heard_at: None,
             harness: None,
             identity: None,
         };
@@ -389,6 +392,13 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[myko_setter]
     pub waiter_unreachable_since: Option<i64>,
+
+    /// When the daemon last considered this session's mail at one of its hooks
+    /// (unix ms), so room mail it couldn't hear while deaf still surfaces once
+    /// (MAR-134, [`crate::room_mail_since`]). Daemon-owned: stamped whenever
+    /// mail is offered, else at most once a minute; registration keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heard_at: Option<i64>,
 
     /// Which agent harness runs this session: `claude`, `codex`, `pi`,
     /// `opencode` or `prime-agent`. Declared. Part of the identity key a
@@ -660,6 +670,7 @@ mod status_age_tests {
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
+            last_heard_at: None,
             harness: None,
             identity: None,
         }
@@ -731,6 +742,32 @@ mod attested_host_tests {
     }
 }
 
+/// Serialises the daemon's read-modify-writes of whole Session rows, so one
+/// can't write back a row another has just changed.
+#[cfg(not(target_arch = "wasm32"))]
+static REGISTRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Stamp `id`'s `last_heard_at` with `at` (MAR-134), under the registration
+/// lock so it can't undo a registration's change. Never moves it back, and
+/// does nothing for a session with no row.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stamp_last_heard(ctx: &CommandContext, id: &SessionId, at: i64) -> Result<(), CommandError> {
+    let _guard = REGISTRATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
+    let Some(row) = sessions.iter().find(|s| &s.id == id) else {
+        return Ok(());
+    };
+    if row.last_heard_at.is_some_and(|heard| heard >= at) {
+        return Ok(());
+    }
+    ctx.emit_set(&Session {
+        last_heard_at: Some(at),
+        ..row.as_ref().clone()
+    })
+}
+
 /// Serialize hook and shim registration because both replace the same Session row.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn update_registered_session(
@@ -738,13 +775,16 @@ pub fn update_registered_session(
     id: &SessionId,
     update: impl FnOnce(Option<&Session>) -> Session,
 ) -> Result<(), CommandError> {
-    static REGISTRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = REGISTRATION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
     let prior = sessions.iter().find(|s| &s.id == id).map(Arc::as_ref);
     let mut session = update(prior);
+    // Daemon-owned (MAR-134): a shim's whole-row registration carries none.
+    session.last_heard_at = session
+        .last_heard_at
+        .max(prior.and_then(|p| p.last_heard_at));
     session.current_task_at = current_task_stamp(
         prior,
         session.current_task.as_deref(),

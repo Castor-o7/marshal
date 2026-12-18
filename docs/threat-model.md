@@ -111,6 +111,11 @@ that header only from a loopback peer, so another machine can't name an address 
 process on the daemon's host could, as it could post anything else there. Under `--tls` the
 pairing name still says which machine it is.
 
+Every session is named in the journal, whichever way it registers first: a session whose first
+hook creates its row gets `[hook] new session`, and one whose MCP shim registers over the
+WebSocket first gets the front's `[front] #N from PEER is session SID` (its later hooks find the
+row and leave no line).
+
 So `journalctl --user -u marshal-daemon | grep 'from 192.0.2.7:'` says whether an address
 connected, when, for how long and as which session, and which sessions its hooks added.
 

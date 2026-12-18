@@ -495,6 +495,7 @@ async fn serve() -> Result<()> {
         shim_version: Some(SHIM_VERSION.to_string()),
         shim_commit: shim_commit(),
         waiter_unreachable_since: None,
+        last_heard_at: None,
         // MUS-3: the same harness and identity the hooks report, since this
         // SET replaces the row the hooks wrote.
         harness: Some(if is_codex { "codex" } else { "claude" }.to_string()),
@@ -2017,6 +2018,7 @@ mod tests {
                 shim_version: None,
                 shim_commit: None,
                 waiter_unreachable_since: None,
+                last_heard_at: None,
                 harness: None,
                 identity: None,
             })
