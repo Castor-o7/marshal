@@ -30,6 +30,11 @@ use std::time::{Duration, Instant};
 
 use crate::link::{PostFailure, Reply};
 
+/// The daemon's default WebSocket port. Since MAR-122 its front serves the
+/// hooks too, so a hook goes to the daemon address's own port.
+const DAEMON_PORT: u16 = 6155;
+/// The hook listener's own port: where a daemon from before MAR-122 serves
+/// its hooks, and where a TLS proxy's daemon serves them.
 const HOOK_PORT: u16 = 6156;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -1018,8 +1023,8 @@ pub(crate) fn registration_base(daemon: &str) -> String {
 }
 
 /// Resolve the daemon hook base URL: explicit arg → `MARSHAL_BASE_URL` env →
-/// derived from the shim's daemon-address (`ws://host:6155` → `http://host:6156`)
-/// → localhost default.
+/// derived from the shim's daemon-address (`ws://host:6155` → `http://host:6155`,
+/// MAR-122) → localhost default.
 fn resolve_base(base_override: Option<&str>) -> String {
     if let Some(b) = base_override.filter(|b| !b.is_empty()) {
         return b.trim_end_matches('/').to_string();
@@ -1036,15 +1041,13 @@ fn resolve_base(base_override: Option<&str>) -> String {
     base_from_daemon(&crate::daemon_address())
 }
 
-fn base_from_daemon(daemon: &str) -> String {
+pub(crate) fn base_from_daemon(daemon: &str) -> String {
     // A `--tls` daemon serves its hooks over TLS too (MAR-23). A pin says
     // the daemon is one: a `wss://` address without one is a TLS proxy in front
-    // of the daemon, whose hooks have always been plain HTTP.
-    let scheme = if daemon.starts_with("wss://") && crate::tls_link::pin().is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    // of the daemon, whose hooks have always been plain HTTP on their own port.
+    let pinned = daemon.starts_with("wss://") && crate::tls_link::pin().is_some();
+    let proxied = daemon.starts_with("wss://") && !pinned;
+    let scheme = if pinned { "https" } else { "http" };
     let authority = daemon
         .strip_prefix("ws://")
         .or_else(|| daemon.strip_prefix("wss://"))
@@ -1052,20 +1055,50 @@ fn base_from_daemon(daemon: &str) -> String {
         .split('/')
         .next()
         .unwrap_or("");
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.find(']')
-            .map(|end| &authority[..=end + 1])
-            .unwrap_or(authority)
-    } else {
-        authority
-            .rsplit_once(':')
-            .filter(|(_, port)| port.parse::<u16>().is_ok())
-            .map(|(host, _)| host)
-            .unwrap_or(authority)
-    };
+    let (host, port) = split_authority(authority);
     let host = if host.is_empty() { "localhost" } else { host };
-    format!("{scheme}://{host}:{HOOK_PORT}")
+    // The daemon's front serves the hooks on its own port (MAR-122), so a hook
+    // goes where the WebSocket does. An address with no port is a proxy's.
+    let port = match (proxied, port, authority.is_empty()) {
+        (false, Some(port), _) => port,
+        (false, None, true) => DAEMON_PORT,
+        _ => HOOK_PORT,
+    };
+    format!("{scheme}://{host}:{port}")
 }
+
+/// `host:port` (or `[v6]:port`) as the host, with its brackets, and the port.
+fn split_authority(authority: &str) -> (&str, Option<u16>) {
+    if authority.starts_with('[') {
+        return match authority.find(']') {
+            Some(end) => (
+                &authority[..=end],
+                authority[end + 1..]
+                    .strip_prefix(':')
+                    .and_then(|p| p.parse().ok()),
+            ),
+            None => (authority, None),
+        };
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => (host, port.parse().ok()),
+        _ => (authority, None),
+    }
+}
+
+/// Where else a hook for `base` may go: a daemon from before MAR-122 serves
+/// hooks only on the hook listener's own port. Only the default port has
+/// one: a daemon on any other port (a scratch one, say) has its hooks posted
+/// to that port or nowhere, never to the live daemon's listener (MAR-115).
+fn legacy_base(base: &str) -> Option<String> {
+    let (scheme, rest) = base.split_once("://")?;
+    let (host, port) = split_authority(rest.trim_end_matches('/'));
+    (port == Some(DAEMON_PORT)).then(|| format!("{scheme}://{host}:{HOOK_PORT}"))
+}
+
+/// Set once a daemon at the default port turned out to be one from before
+/// MAR-122, so this process's later hooks go straight to its hook port.
+static LEGACY_DAEMON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Blocking HTTP/1.1 POST with a complete Content-Length response.
 /// One deadline covers resolution, connection, writes and framed reads.
@@ -1076,12 +1109,51 @@ fn http_post(base: &str, path: &str, body: &str, timeout: Duration) -> Option<St
 }
 
 /// [`http_post`], saying why it failed.
+///
+/// A hook for the default port that finds nothing there, or a 404 from a
+/// front that serves only the WebSocket, is a daemon from before MAR-122: the
+/// hook goes to its hook port instead, and so do this process's later ones.
+/// Only then: a request that may have been served isn't sent twice.
 fn http_post_why(
     base: &str,
     path: &str,
     body: &str,
     deadline: Instant,
 ) -> Result<Reply, PostFailure> {
+    use std::sync::atomic::Ordering;
+    let Some(legacy) = legacy_base(base) else {
+        let conn = connect_base(base, deadline)?;
+        return send(conn, path, body, deadline);
+    };
+    if LEGACY_DAEMON.load(Ordering::Relaxed) {
+        let conn = connect_base(&legacy, deadline)?;
+        return send(conn, path, body, deadline);
+    }
+    let first = match connect_base(base, deadline) {
+        Ok(conn) => send(conn, path, body, deadline),
+        Err(_) => Err(PostFailure::Status(404)),
+    };
+    match first {
+        Err(PostFailure::Status(404)) => {
+            let conn = connect_base(&legacy, deadline)?;
+            let reply = send(conn, path, body, deadline);
+            if reply.is_ok() {
+                LEGACY_DAEMON.store(true, Ordering::Relaxed);
+            }
+            reply
+        }
+        first => first,
+    }
+}
+
+/// A connection to a hook base, with what the request needs to name it.
+struct HookConn {
+    stream: crate::link::Stream,
+    hostport: String,
+    authorization: String,
+}
+
+fn connect_base(base: &str, deadline: Instant) -> Result<HookConn, PostFailure> {
     let left = || {
         deadline
             .checked_duration_since(Instant::now())
@@ -1105,7 +1177,7 @@ fn http_post_why(
         resolve_within(format!("{host}:{port}"), left()?).ok_or(PostFailure::Unreachable)?;
     let tcp =
         crate::link::connect_any(addrs.as_slice(), deadline).ok_or(PostFailure::Unreachable)?;
-    let mut stream = if tls {
+    let stream = if tls {
         crate::link::Stream::Tls(Box::new(crate::tls_link::connect_https(tcp).map_err(
             |e| {
                 // The hooks run before logging is set up, and a pin that's
@@ -1132,6 +1204,25 @@ fn http_post_why(
             .unwrap_or_default()
     } else {
         String::new()
+    };
+    Ok(HookConn {
+        stream,
+        hostport: hostport.to_string(),
+        authorization,
+    })
+}
+
+fn send(conn: HookConn, path: &str, body: &str, deadline: Instant) -> Result<Reply, PostFailure> {
+    let HookConn {
+        mut stream,
+        hostport,
+        authorization,
+    } = conn;
+    let left = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(PostFailure::Unreachable)
     };
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\n\
@@ -1531,15 +1622,41 @@ mod tests {
 
     #[test]
     fn derives_hook_base_from_daemon_authority() {
+        // MAR-122: the hooks go to the daemon's own port.
         assert_eq!(
             base_from_daemon("ws://marshal.example:6155"),
-            "http://marshal.example:6156"
+            "http://marshal.example:6155"
         );
+        assert_eq!(
+            base_from_daemon("ws://127.0.0.1:7155/myko"),
+            "http://127.0.0.1:7155"
+        );
+        // A TLS proxy (no pin) keeps the hook port, as ever.
         assert_eq!(
             base_from_daemon("wss://marshal.example:443/myko/mcp"),
             "http://marshal.example:6156"
         );
-        assert_eq!(base_from_daemon("ws://[::1]:6155"), "http://[::1]:6156");
-        assert_eq!(base_from_daemon(""), "http://localhost:6156");
+        assert_eq!(
+            base_from_daemon("ws://marshal.example/myko"),
+            "http://marshal.example:6156"
+        );
+        assert_eq!(base_from_daemon("ws://[::1]:6155"), "http://[::1]:6155");
+        assert_eq!(base_from_daemon(""), "http://localhost:6155");
+    }
+
+    #[test]
+    fn only_the_default_port_falls_back_to_the_hook_port() {
+        assert_eq!(
+            legacy_base("http://murph:6155").as_deref(),
+            Some("http://murph:6156")
+        );
+        assert_eq!(
+            legacy_base("https://[::1]:6155/").as_deref(),
+            Some("https://[::1]:6156")
+        );
+        // MAR-115: a daemon on another port never sends its hooks to :6156.
+        assert_eq!(legacy_base("http://127.0.0.1:7155"), None);
+        assert_eq!(legacy_base("http://127.0.0.1:6156"), None);
+        assert_eq!(legacy_base("http://marshal.example"), None);
     }
 }

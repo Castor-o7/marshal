@@ -140,6 +140,27 @@ pub fn with_caller<R>(caller: Option<myko_auth::Principal>, f: impl FnOnce() -> 
     CALLER.sync_scope(caller, f)
 }
 
+/// Where a hook request came from, for the journal (MAR-127).
+#[derive(Clone, Debug)]
+pub struct HookRequest {
+    /// The connection's peer: the client in plain mode, the TLS front
+    /// (loopback) under `--tls`.
+    pub peer: Option<std::net::SocketAddr>,
+    /// The route, such as `/hook/prompt-submit`.
+    pub path: String,
+}
+
+tokio::task_local! {
+    /// The hook request being handled, set by the hook listener (MAR-127).
+    static REQUEST: HookRequest;
+}
+
+/// Run `f` as the handling of `request`, so a session it registers is logged
+/// with where it came from.
+pub fn with_request<R>(request: HookRequest, f: impl FnOnce() -> R) -> R {
+    REQUEST.sync_scope(request, f)
+}
+
 fn caller() -> Option<myko_auth::Principal> {
     CALLER.try_with(Clone::clone).ok().flatten()
 }
@@ -503,6 +524,38 @@ fn register_hook_session(
     Ok(register_hook_session_unchecked(query, body, ctx, activity))
 }
 
+/// Log a hook request that registered a session the daemon didn't have
+/// (MAR-127): one line per new session id, with the peer and what it
+/// declared, rate-limited per peer by [`crate::conn_log::hook_registered`].
+/// MAR-112 logs the hook port's refusals; this is its accepted registrations.
+/// In plain mode nothing here is checked (MAR-116), so the line is how the
+/// operator sees who is adding sessions.
+fn log_new_session(
+    sid: &str,
+    operator: Option<&str>,
+    host: Option<&str>,
+    harness: Option<&str>,
+    cwd: &str,
+) {
+    let request = REQUEST.try_with(Clone::clone).ok();
+    let principal = caller()
+        .map(|p| format!(", paired as {:?}", p.subject))
+        .unwrap_or_default();
+    let via = request
+        .as_ref()
+        .map(|r| format!(" via {}", r.path))
+        .unwrap_or_default();
+    crate::conn_log::hook_registered(
+        request.and_then(|r| r.peer),
+        &format!(
+            "{sid}: operator {:?}, host {:?}, harness {:?}, cwd {cwd:?}{principal}{via}",
+            operator.unwrap_or(""),
+            host.unwrap_or(""),
+            harness.unwrap_or(""),
+        ),
+    );
+}
+
 fn register_hook_session_unchecked(
     query: &str,
     body: &[u8],
@@ -611,35 +664,44 @@ fn register_hook_session_unchecked(
                 updated.identity = identity;
                 updated
             }
-            None => Session {
-                id: sid_typed.clone(),
-                client_id: None,
-                agent_id,
-                pid: 0,
-                cwd,
-                git_branch: None,
-                current_task: None,
-                // Codex has no per-PID name manifest; identity is hook-owned.
-                session_name: None,
-                activity: None,
-                activity_at: None,
-                kind: None,
-                connected_at: now,
-                last_activity_at: active_at,
-                last_tool: None,
-                last_tool_at: None,
-                operator,
-                host,
-                project,
-                channels_enabled: None,
-                acks_pushes: None,
-                current_task_at: None,
-                shim_version: None,
-                shim_commit: None,
-                waiter_unreachable_since: None,
-                harness,
-                identity,
-            },
+            None => {
+                log_new_session(
+                    &sid,
+                    operator.as_deref(),
+                    host.as_ref().map(|h| h.name.as_str()),
+                    harness.as_deref(),
+                    &cwd,
+                );
+                Session {
+                    id: sid_typed.clone(),
+                    client_id: None,
+                    agent_id,
+                    pid: 0,
+                    cwd,
+                    git_branch: None,
+                    current_task: None,
+                    // Codex has no per-PID name manifest; identity is hook-owned.
+                    session_name: None,
+                    activity: None,
+                    activity_at: None,
+                    kind: None,
+                    connected_at: now,
+                    last_activity_at: active_at,
+                    last_tool: None,
+                    last_tool_at: None,
+                    operator,
+                    host,
+                    project,
+                    channels_enabled: None,
+                    acks_pushes: None,
+                    current_task_at: None,
+                    shim_version: None,
+                    shim_commit: None,
+                    waiter_unreachable_since: None,
+                    harness,
+                    identity,
+                }
+            }
         });
     if let Err(e) = result {
         log::warn!("[hook] session SET failed for {sid}: {e:?}");
@@ -1366,6 +1428,55 @@ mod lease_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_ctx() -> Arc<MykoServerContext> {
+        marshal_entities::link();
+        crate::link();
+        let blackhole: Arc<dyn myko::server::Persister> = Arc::new(myko_server::BlackholePersister);
+        let server = myko_server::MykoServer::builder()
+            .with_default_persister(blackhole)
+            .build();
+        Arc::new(server.ctx())
+    }
+
+    #[test]
+    fn a_hook_that_registers_a_new_session_logs_it_once_with_its_peer() {
+        // MAR-127: on 12-17 the live hook listener took four registrations
+        // from operator "codex" that nothing in the journal recorded.
+        let ctx = test_ctx();
+        let peer: std::net::SocketAddr = "192.0.2.77:50406".parse().unwrap();
+        let body = br#"{"session_id":"mar-127-new","cwd":"/Users/josh/Documents/Caster"}"#;
+        let hook = |path: &str| {
+            with_request(
+                HookRequest {
+                    peer: Some(peer),
+                    path: path.to_string(),
+                },
+                || {
+                    with_caller(None, || {
+                        dispatch(path, "host=a1&operator=codex&harness=claude", body, &ctx)
+                    })
+                },
+            )
+        };
+        assert_eq!(hook("/hook/prompt-submit").map(|o| o.status), Some(200));
+        // The same session's later hooks are not new sessions.
+        assert_eq!(hook("/hook/prompt-submit").map(|o| o.status), Some(200));
+        let lines = crate::conn_log::tests::lines_with("192.0.2.77");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        for part in [
+            "[hook] new session from 192.0.2.77:50406",
+            "mar-127-new",
+            "operator \"codex\"",
+            "host \"a1\"",
+            "harness \"claude\"",
+            "cwd \"/Users/josh/Documents/Caster\"",
+            "via /hook/prompt-submit",
+        ] {
+            assert!(line.contains(part), "{part} missing from {line}");
+        }
+    }
 
     #[test]
     fn a_truncation_notice_names_a_uri_the_resource_serves() {
