@@ -25,7 +25,10 @@
 //!   LeaveRoom, `id` on every `SetSession*` setter and on `LeaveSession`
 //!   (MAR-143; the binding goes once its row has), and `id` on myko's
 //!   generated `DeleteSession` and every id in `DeleteSessions` (MAR-141). A
-//!   delete releases what it names.
+//!   delete releases what it names. myko checks a command again just before
+//!   running it, so a delete also passes for the principal whose own delete
+//!   released the id moments before (MAR-152); without that, the holder's
+//!   delete hung unanswered.
 //! - A client event writing another session's row: a `Message` (as its
 //!   sender), a `MessageRead`, a `RoomMember` or a `WakeWatcher`.
 //! - `SessionIdentity`, `SessionNickname` and `Succession` are the daemon's
@@ -53,8 +56,9 @@
 //! covered here. That's MAR-81.
 //!
 //! A binding goes when its session does: the hook listener's session-end,
-//! the cleanup sweep, `marshal-daemon forget` and a client's own `Session`
-//! DEL all call [`release`], so the table can't grow without bound. A
+//! the cleanup sweep, `marshal-daemon forget`, a client's `LeaveSession` and
+//! its own `DeleteSession(s)` all release it (a raw `Session` DEL is refused,
+//! MAR-147), so the table can't grow without bound. A
 //! released session's principal is remembered for a day, because succession
 //! (MAR-83) asks about dead sessions: a successor takes over a predecessor
 //! only within one principal, and [`same_principal`] answers from the live
@@ -98,6 +102,13 @@ pub const BINDINGS_FILE: &str = "bindings";
 /// How long a released session's principal is remembered, for succession.
 const FORMER_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// How long after a delete's check released a session the same principal's
+/// delete of it still passes (MAR-152). myko authorizes a command twice, on
+/// arrival and again just before it runs, and the first check of a delete
+/// releases what it names, so the second finds nobody holding it. This covers
+/// that gap, a command's wait in the queue, and nothing more.
+const JUST_RELEASED_MS: i64 = 60 * 1000;
+
 /// Which principal holds each session id, and held each released one.
 ///
 /// MAR-145: with a file (see [`Table::persisted`]), both maps are written to
@@ -108,6 +119,10 @@ const FORMER_MS: i64 = 24 * 60 * 60 * 1000;
 pub struct Table {
     owners: Mutex<HashMap<Arc<str>, String>>,
     former: Mutex<HashMap<Arc<str>, (String, i64)>>,
+    /// Sessions a delete's own check released, by whom and when (MAR-152):
+    /// for myko's second check of that same delete. Not kept in the file;
+    /// any other release, or a claim, of the id ends it.
+    deleted: Mutex<HashMap<Arc<str>, (String, i64)>>,
     file: Option<PathBuf>,
     /// One write at a time, each of the whole table, so the last one wins.
     saving: Mutex<()>,
@@ -213,6 +228,7 @@ impl Table {
             }
             owners.insert(Arc::from(session), who.to_owned());
         }
+        self.deleted_lock().remove(session);
         self.save();
         Ok(())
     }
@@ -226,6 +242,46 @@ impl Table {
         }
     }
 
+    /// For a delete (MAR-141, MAR-152): `who` holds `session`, or nobody does
+    /// and `who`'s own delete released it within [`JUST_RELEASED_MS`]. The
+    /// second is myko's re-check of that delete. A release by anything else
+    /// (a revoke, a session end, the sweep) doesn't count, and once the id is
+    /// claimed again the former holder can't delete it.
+    fn may_delete(&self, who: Option<&str>, session: &str, now_ms: i64) -> Result<(), AuthError> {
+        let who = who.ok_or(AuthError::Forbidden)?;
+        let owners = self.lock();
+        match owners.get(session) {
+            Some(owner) if owner == who => return Ok(()),
+            Some(_) => return Err(AuthError::Forbidden),
+            None => {}
+        }
+        let deleted = self.deleted.lock().unwrap_or_else(PoisonError::into_inner);
+        match deleted.get(session) {
+            Some((owner, at))
+                if owner == who && (0..=JUST_RELEASED_MS).contains(&(now_ms - at)) =>
+            {
+                Ok(())
+            }
+            _ => Err(AuthError::Forbidden),
+        }
+    }
+
+    /// A delete's check releasing `session` (MAR-152): as [`Table::release`],
+    /// and its holder's delete of it passes myko's second check.
+    fn release_for_delete(&self, session: &str, now_ms: i64) {
+        let owner = self.owner_of(session);
+        self.release_at(session, now_ms);
+        if let Some(owner) = owner {
+            let mut deleted = self.deleted_lock();
+            deleted.retain(|_, (_, at)| now_ms - *at <= JUST_RELEASED_MS);
+            deleted.insert(Arc::from(session), (owner, now_ms));
+        }
+    }
+
+    fn deleted_lock(&self) -> MutexGuard<'_, HashMap<Arc<str>, (String, i64)>> {
+        self.deleted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Forget who holds `session`, remembering who did for [`FORMER_MS`].
     /// True when someone held it.
     pub fn release(&self, session: &str) -> bool {
@@ -233,6 +289,7 @@ impl Table {
     }
 
     fn release_at(&self, session: &str, now_ms: i64) -> bool {
+        self.deleted_lock().remove(session);
         let Some(owner) = self.lock().remove(session) else {
             return false;
         };
@@ -479,11 +536,15 @@ impl<A: Authorizer> SessionBinding<A> {
                     .map(|ids| ids.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default()
             };
+            // MAR-152: myko checks a command again just before running it; by
+            // then the first check has released these, so a delete accepts the
+            // principal that just released them, not only the holder.
+            let now_ms = chrono::Utc::now().timestamp_millis();
             for id in &ids {
-                self.table.must_own(who, id)?;
+                self.table.may_delete(who, id, now_ms)?;
             }
             for id in ids {
-                self.table.release(id);
+                self.table.release_for_delete(id, now_ms);
             }
             return Ok(());
         }
@@ -926,6 +987,68 @@ mod tests {
                 command("DeleteSession", &json!({ "id": "revoked" }))
             ),
             Err(AuthError::Forbidden)
+        );
+    }
+
+    #[test]
+    fn myko_rechecks_a_delete_and_only_its_own_release_lets_it_through() {
+        // MAR-152: myko authorizes a command again just before running it.
+        // The holder's DeleteSession passes both checks; the first releases.
+        let binding = SessionBinding::new(AllowAll, None);
+        let alice = identity("alice");
+        let bob = identity("bob");
+        for id in ["s1", "s2"] {
+            assert!(
+                binding
+                    .authorize(&alice, command("RegisterSession", &register(id)))
+                    .is_ok()
+            );
+        }
+        let delete = json!({ "id": "s1" });
+        assert!(
+            binding
+                .authorize(&alice, command("DeleteSession", &delete))
+                .is_ok()
+        );
+        assert!(
+            binding.table().owner_of("s1").is_none(),
+            "the first check released it"
+        );
+        assert!(
+            binding
+                .authorize(&alice, command("DeleteSession", &delete))
+                .is_ok(),
+            "myko's second check of the same delete"
+        );
+        assert_eq!(
+            binding.authorize(&bob, command("DeleteSession", &delete)),
+            Err(AuthError::Forbidden),
+            "only the principal that released it"
+        );
+
+        // Only within the window, and only until the id is claimed again.
+        let key = principal_key(&alice.principal);
+        let table = binding.table();
+        table.release_for_delete("s2", 1_000);
+        assert!(
+            table
+                .may_delete(Some(&key), "s2", 1_000 + JUST_RELEASED_MS)
+                .is_ok()
+        );
+        assert_eq!(
+            table.may_delete(Some(&key), "s2", 1_001 + JUST_RELEASED_MS),
+            Err(AuthError::Forbidden),
+            "a minute on, released is just released"
+        );
+        assert!(
+            binding
+                .authorize(&bob, command("RegisterSession", &register("s1")))
+                .is_ok()
+        );
+        assert_eq!(
+            binding.authorize(&alice, command("DeleteSession", &delete)),
+            Err(AuthError::Forbidden),
+            "claimed again: the former holder's delete is refused"
         );
     }
 
