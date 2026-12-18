@@ -27,6 +27,9 @@ import {
   readMessages,
   sendMessage,
   setLastActivityAt,
+  registerSessionCommand,
+  leaveSessionCommand,
+  isMissingCommand,
   setSessionStatus,
   type BroadcastMessageResult,
   type JoinRoomResult,
@@ -143,12 +146,22 @@ export class MarshalDaemon {
     this.client.setAddress(withMykoPath(this.cfg.address));
   }
 
-  stop(): void {
+  stop(): Promise<void> {
     for (const item of this.sessions.values()) this.emitDel(item);
+    const leaving = [...this.deleting];
     this.sessions.clear();
     if (this.livenessTimer) { clearInterval(this.livenessTimer); this.livenessTimer = null; }
-    this.client.disconnect();
     this.started = false;
+    // MAR-142: the deletes are commands now. Let the daemon answer them (for
+    // a second at most) before closing, so it isn't left writing its answers
+    // to a closed socket, which it logs as an error.
+    const answered = Promise.race([
+      Promise.allSettled(leaving),
+      new Promise((resolve) => setTimeout(resolve, 1000)),
+    ]);
+    return answered.then(() => {
+      if (!this.started) this.client.disconnect();
+    });
   }
 
   onNotify(handler: NotifyHandler): void { this.notifyHandler = handler; }
@@ -355,13 +368,33 @@ export class MarshalDaemon {
     }
   }
 
+  /** Register `item` through the daemon's RegisterSession (MAR-142), which
+   *  keeps the fields the daemon writes; a raw SET only for a daemon too old to
+   *  have the command, as the Rust shim does (`emit_session_set`). */
   private emitSet(item: SessionItem): void {
-    this.client.sendEvent(this.event(item, "SET"));
+    this.send(registerSessionCommand(item)).catch((error: unknown) => {
+      if (isMissingCommand(error, "RegisterSession")) {
+        // Still the row we hold: don't resurrect one deregistered meanwhile.
+        if (this.sessions.get(item.id) === item) this.client.sendEvent(this.event(item, "SET"));
+      } else {
+        this.log(`registering ${item.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
   }
 
-  private emitDel(item: SessionItem): void {
-    this.client.sendEvent(this.event(item, "DEL"));
+  /** Leave `item`'s row with LeaveSession (MAR-142, MAR-143), in order after
+   *  any RegisterSession on this connection; a raw DEL for an old daemon. */
+  private emitDel(item: SessionItem): Promise<unknown> {
+    const deleting = this.send(leaveSessionCommand(item.id)).catch((error: unknown) => {
+      if (isMissingCommand(error, "LeaveSession")) this.client.sendEvent(this.event(item, "DEL"));
+    });
+    this.deleting.add(deleting);
+    void deleting.finally(() => this.deleting.delete(deleting));
+    return deleting;
   }
+
+  /** LeaveSession commands not yet answered, which `stop` waits for. */
+  private readonly deleting = new Set<Promise<unknown>>();
 
   private event(item: SessionItem, changeType: "SET" | "DEL"): MEvent {
     return {
