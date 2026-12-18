@@ -153,5 +153,15 @@ Honest, and each with where it closes.
   could post hooks for a session it had already registered, unrecorded. Through a front, the hook
   listener takes the client's address from the front's `X-Marshal-Peer`, believed only from
   loopback (MAR-133); the token is what it checks.
+- **In plain mode, a client may write or delete any Session row, and nothing records it.** A raw
+  `Session` SET or DEL from a client, or myko's generated `DeleteSession`/`DeleteSessions`, can
+  replace or remove another session's row, and none of them passes the Session write lock
+  (MAR-136). The web console and the opencode, pi and prime-agent plugins register this way today.
+  It isn't refused because those clients would stop working. It isn't logged because myko asks an
+  authorizer only when an auth provider is installed, and plain mode has none. Installing one to
+  log would admit every plain connection as the same anonymous caller, with no peer, which can't
+  tell one writer from another, and it would change the plain daemon's admission. Under pairing,
+  `SessionBinding` refuses these for a session the principal doesn't hold (MAR-80; the deletes
+  since MAR-141).
 - **Not yet run outside loopback tests**: no IPv6 run, no Windows run of TLS or pairing, not yet on
   Murph with a real paired machine.
