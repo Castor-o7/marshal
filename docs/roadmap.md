@@ -853,6 +853,22 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   already twice, and each keeps the text its closing PR wrote (#99, #100), the one Rally verified; and the watchman's trial of merging locally when only the
   roadmap conflicts is written in CONTRIBUTING.md, with `scripts/local_merge_check.py` to check that such a merge is
   the pull request's diff and nothing else, tested on a union merge, one with an extra line, and a wrong head.
+- [ ] **MAR-137: The threat model's gap list says what the code does about caps and the allow-list.** From the TLS
+  and pairing turn-on rehearsal (12-18): the list still said there were no connection limits, no send allowance
+  and no sender allow-list, though MAR-88 and MAR-89 built all three, off unless configured. Done when: each line
+  says it's off unless configured, which variable or file turns it on, and where it's enforced
+  (`limits::ConnLimits::try_acquire` in `tls::serve`, TLS only; `rate::take` and `controls::sender_allowed` in
+  `SendMessage` and `BroadcastMessage`; `allowed-senders` reread every 2 s by `controls::run`).
+- [ ] **MAR-138: A revoked machine's sessions leave the roster at once.** From the same rehearsal: after
+  `marshal-daemon unpair`, the machine's token was refused within a second, but its rows stayed on the roster
+  showing `wake=waiting` until the reconnect grace (20 min for another host). Done when: each sweeper tick drops
+  the sessions whose holder in the session binding is a paired machine the pairing store no longer names, the way
+  the reap does (binding released, offers dropped, rooms and wake watchers after; stored mail kept), with a
+  `[cleanup] dropped session SID: its machine NAME's pairing was revoked` line each; it goes by holder, not
+  declared host, so a host session declaring the machine's name stays; the threat model's revoke paragraph says
+  so, and that after a daemon restart (holders unknown, MAR-83) a revoke waits for the grace; with a unit test of
+  the lookup and a test against the built daemon (revoke drops at once, the host's look-alike stays, and the
+  machine paired again is offered its mail on its first hook) that fails without the sweep.
 - [x] **MAR-140: The sweeper reaps a session only if its row is unchanged since it chose it.** The sweeper
   chose its dead sessions from one read of the store and deleted them after, without looking again, so a
   hook, setter or re-registration landing in between was reaped anyway (soaring-oasis's read of MAR-136;
