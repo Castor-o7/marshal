@@ -724,6 +724,12 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   answer is TLS and pairing (`--tls`), so it waits until that is scheduled (B5/B6). Done when: decided
   with the operator, either Murph runs `--tls` with its machines paired, or plain mode's hook listener
   refuses registrations from outside an allow list, with a test of each refusal.
+- [x] **MAR-157: The threat model says what plain mode's hook listener can and can't refuse.** For
+  MAR-116: by address only (the TCP peer, or a front's `X-Marshal-Peer` from loopback), never by the
+  declared operator, host, cwd or harness. On the operator's daemon host the address check is the
+  host firewall's list of client addresses, which has to follow a client whose DHCP address isn't
+  reserved. A host with no firewall has none, and MAR-116 stays the operator's call. A doc line, not a daemon change: an allow list
+  in the daemon would be a second copy of the firewall's.
 - [x] **MAR-127: The hook listener logs each new session it registers.** The first step toward MAR-116:
   log, don't refuse. A hook request that creates a session row leaves one line with its peer address
   and what it declared (operator, host, harness, cwd, route, and the pairing name under `--tls`), 20 lines
