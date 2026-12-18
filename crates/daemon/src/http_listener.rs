@@ -68,7 +68,7 @@ pub async fn serve_until(
     let bind = listener.local_addr()?;
     log::info!("marshal hook listener on http://{bind} (/hook/*)");
     loop {
-        let (stream, _peer) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
             Err(e) => {
                 log::warn!("[hook] accept error: {e}");
@@ -78,7 +78,7 @@ pub async fn serve_until(
         let ctx = ctx.clone();
         let stopping = stopping.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, ctx, stopping).await {
+            if let Err(e) = handle_conn(stream, peer, ctx, stopping).await {
                 log::debug!("[hook] connection error: {e}");
             }
         });
@@ -87,6 +87,7 @@ pub async fn serve_until(
 
 async fn handle_conn(
     mut stream: TcpStream,
+    peer: SocketAddr,
     ctx: Arc<MykoServerContext>,
     stopping: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
@@ -181,11 +182,17 @@ async fn handle_conn(
         }
     };
 
+    let request = hooks::HookRequest {
+        peer: Some(peer),
+        path: path.to_string(),
+    };
     if path == "/hook/wait" {
-        return handle_wait(stream, query, &body, &ctx, stopping, caller).await;
+        return handle_wait(stream, query, &body, &ctx, stopping, caller, request).await;
     }
 
-    match hooks::with_caller(caller, || hooks::dispatch(path, query, &body, &ctx)) {
+    match hooks::with_request(request, || {
+        hooks::with_caller(caller, || hooks::dispatch(path, query, &body, &ctx))
+    }) {
         Some(outcome) if outcome.status != 200 => {
             write_response(&mut stream, outcome.status, &outcome.body).await
         }
@@ -292,8 +299,11 @@ async fn handle_wait(
     ctx: &Arc<MykoServerContext>,
     mut stopping: watch::Receiver<bool>,
     caller: Option<myko_auth::Principal>,
+    request: hooks::HookRequest,
 ) -> std::io::Result<()> {
-    let begun = hooks::with_caller(caller, || hooks::begin_wait(query, body, ctx));
+    let begun = hooks::with_request(request, || {
+        hooks::with_caller(caller, || hooks::begin_wait(query, body, ctx))
+    });
     let (sid, cmd_ctx) = match begun {
         Ok(Some(pair)) => pair,
         Ok(None) => return write_response(&mut stream, 200, "").await,

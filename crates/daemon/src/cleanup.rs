@@ -18,6 +18,10 @@
 //!   `PULL_STALE_AFTER` activity backstop reaps rows whose every hook signal
 //!   has been silent for a day — without it, uncleanly-dead agents accrete
 //!   durable sessions without bound (lv-6731).
+//!   A row with no hook since it registered (no prompt, no tool) goes sooner,
+//!   at the remote grace ([`Grace::unused_hook_row`], MAR-123): a hook whose
+//!   agent never followed it. A pull session holding a wait, or a Codex
+//!   bridge's wake path, is kept either way (MAR-6).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -97,6 +101,25 @@ impl Grace {
         } else {
             self.remote
         }
+    }
+}
+
+impl Grace {
+    /// How long a hook-only session that registered and has had no hook since
+    /// is kept (MAR-123): the remote grace, 20 minutes unless
+    /// [`REMOTE_GRACE_ENV`] says otherwise, for a local session too.
+    ///
+    /// Such a row has no connection whose loss could be timed: its only signal
+    /// is its registration. That may be a hook whose agent never followed it
+    /// (a phantom), or a session whose shim hasn't attached yet, or a Codex TUI
+    /// opened and not yet given a prompt. [`STALE_AFTER`]'s 60 s would reap the
+    /// last two while they're alive. The remote grace leaves room for them, and
+    /// for a remote laptop's sleep as it does for a shim session. A live session
+    /// reaped by it is repaired by its next hook, which registers it again, and
+    /// keeps its direct mail, and its handle (frozen in `SessionNickname`)
+    /// unless a successor with its identity has taken it meanwhile (MUS-3).
+    pub fn unused_hook_row(&self) -> Duration {
+        self.remote
     }
 }
 
@@ -567,7 +590,24 @@ fn sweep_once(
             // every hook signal has been silent that long. A live TUI that
             // trips it is repaired on its next prompt (idempotent hook
             // re-registration).
+            //
+            // MAR-123: a row that registered and has had no hook since (no
+            // prompt, no tool) goes much sooner, at the remote grace, on any
+            // host. That's a hook whose agent never followed it: rugged-gull's
+            // four phantoms from a1 (12-17) sat on the roster ~30 min, and
+            // would have for a day. A row holding a wait, or with a Codex
+            // bridge's wake path, is alive whatever its hooks say (MAR-6).
+            None if held.contains(&id) => {}
             None => {
+                let used = session.last_tool_at.is_some()
+                    || session
+                        .last_activity_at
+                        .is_some_and(|at| at > session.connected_at);
+                let limit = if used {
+                    PULL_STALE_AFTER
+                } else {
+                    grace.unused_hook_row()
+                };
                 let last_signal_ms = [
                     session.last_activity_at,
                     session.last_tool_at,
@@ -577,7 +617,7 @@ fn sweep_once(
                 .flatten()
                 .max()
                 .unwrap_or(0);
-                if now_ms.saturating_sub(last_signal_ms) >= PULL_STALE_AFTER.as_millis() as i64 {
+                if now_ms.saturating_sub(last_signal_ms) >= limit.as_millis() as i64 {
                     to_delete.push(id);
                 }
             }
@@ -675,6 +715,8 @@ fn bridged_sessions(ctx: &MykoServerContext, now_ms: i64) -> HashSet<Arc<str>> {
 
 /// Sessions with a held wait that counts now: a `WakeWatcher` whose `until`
 /// is in the future but within `HELD_WAIT_HORIZON_MS`.
+/// A Codex bridge's wake path counts as well: its record names the session in
+/// `session_id`, and the listener writes it with the same `until`.
 fn held_waits(ctx: &MykoServerContext, now_ms: i64) -> HashSet<Arc<str>> {
     let Some(store) = ctx.registry.get(WakeWatcher::ENTITY_NAME_STATIC) else {
         return HashSet::new();
@@ -852,6 +894,136 @@ mod tests {
         let event = MEvent::from_item(&session, MEventType::SET, &Uuid::new_v4().to_string());
         ctx.apply_event_batch(vec![event])
             .expect("apply WS Session SET");
+    }
+
+    /// A row as `/hook/session-start` leaves it when nothing follows (MAR-123):
+    /// registered at `at`, active then, and no hook since.
+    fn set_registered_only(ctx: &MykoServerContext, id: &str, at: i64, host: Option<&str>) {
+        let session = Session {
+            id: SessionId(Arc::from(id)),
+            client_id: None,
+            agent_id: None,
+            pid: 0,
+            cwd: "/repo".into(),
+            git_branch: None,
+            current_task: None,
+            current_task_at: None,
+            session_name: None,
+            activity: None,
+            activity_at: None,
+            kind: None,
+            connected_at: at,
+            last_activity_at: Some(at),
+            last_tool: None,
+            last_tool_at: None,
+            operator: None,
+            host: host.map(|name| marshal_entities::HostInfo {
+                name: name.into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            }),
+            project: None,
+            channels_enabled: None,
+            acks_pushes: None,
+            shim_version: None,
+            shim_commit: None,
+            waiter_unreachable_since: None,
+            harness: None,
+            identity: None,
+        };
+        let event = MEvent::from_item(&session, MEventType::SET, &Uuid::new_v4().to_string());
+        ctx.apply_event_batch(vec![event])
+            .expect("apply hook Session SET");
+    }
+
+    #[test]
+    fn a_hook_row_never_used_after_registering_goes_at_the_remote_grace() {
+        let ctx = setup();
+        set_client(&ctx, "ws-client");
+        let now = Utc::now().timestamp_millis();
+        let past = now - REMOTE_STALE_AFTER.as_millis() as i64 - 1_000;
+        let within = now - REMOTE_STALE_AFTER.as_millis() as i64 + 60_000;
+        set_registered_only(&ctx, "phantom-local", past, Some("Murph"));
+        set_registered_only(&ctx, "phantom-a1", past, Some("a1"));
+        set_registered_only(&ctx, "phantom-no-host", past, None);
+        set_registered_only(&ctx, "just-opened", within, Some("Murph"));
+        // Registered as long ago, but a prompt or a tool followed: a session
+        // in use, idle at its prompt, which keeps the day-long backstop.
+        set_hook_session(&ctx, "used-then-idle", past + 5_000);
+
+        sweep_once(&ctx, &mut HashMap::new(), &grace());
+
+        let ids = session_ids(&ctx);
+        for gone in ["phantom-local", "phantom-a1", "phantom-no-host"] {
+            assert!(
+                !ids.contains(gone),
+                "{gone} is past the remote grace with no hook since registering"
+            );
+        }
+        assert!(
+            ids.contains("just-opened"),
+            "within the grace, a fresh registration stays"
+        );
+        assert!(
+            ids.contains("used-then-idle"),
+            "a row used after registering waits for PULL_STALE_AFTER"
+        );
+    }
+
+    #[test]
+    fn a_never_used_hook_row_with_a_wait_or_a_bridge_is_kept() {
+        let ctx = setup();
+        set_client(&ctx, "ws-client");
+        let now = Utc::now().timestamp_millis();
+        let past = now - REMOTE_STALE_AFTER.as_millis() as i64 - 1_000;
+        set_registered_only(&ctx, "waiting", past, Some("a1"));
+        set_registered_only(&ctx, "bridged", past, Some("Murph"));
+        set_registered_only(&ctx, "wait-ended", past, Some("Murph"));
+        // MAR-6: a held `/hook/wait`; a Codex bridge's wake path; and a wait
+        // that ended, which keeps nothing.
+        set_held_wait(&ctx, "waiting", now + 30_000);
+        let bridge = WakeWatcher {
+            id: marshal_entities::WakeWatcherId(Arc::from(WakeWatcher::bridge_id("bridged", "b1"))),
+            until: now + 30_000,
+            session_id: Some(SessionId(Arc::from("bridged"))),
+        };
+        ctx.apply_event_batch(vec![MEvent::from_item(
+            &bridge,
+            MEventType::SET,
+            &Uuid::new_v4().to_string(),
+        )])
+        .expect("apply bridge WakeWatcher SET");
+        set_held_wait(&ctx, "wait-ended", now - 1_000);
+
+        sweep_once(&ctx, &mut HashMap::new(), &grace());
+
+        let ids = session_ids(&ctx);
+        assert!(
+            ids.contains("waiting"),
+            "a hook-only session holding its wait is alive (MAR-6)"
+        );
+        assert!(
+            ids.contains("bridged"),
+            "a bridge's wake path keeps its session"
+        );
+        assert!(
+            !ids.contains("wait-ended"),
+            "a wait that ended keeps nothing"
+        );
+    }
+
+    #[test]
+    fn a_never_used_hook_row_follows_the_configured_remote_grace() {
+        let ctx = setup();
+        set_client(&ctx, "ws-client");
+        let now = Utc::now().timestamp_millis();
+        set_registered_only(&ctx, "ninety-seconds-ago", now - 90_000, Some("Murph"));
+        let short = Grace {
+            local_host: "Murph".into(),
+            remote: Duration::from_secs(60),
+        };
+        sweep_once(&ctx, &mut HashMap::new(), &short);
+        assert!(!session_ids(&ctx).contains("ninety-seconds-ago"));
     }
 
     /// A held `/hook/wait`'s record: keyed by the session id, as the hook
