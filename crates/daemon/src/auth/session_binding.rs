@@ -59,7 +59,11 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use marshal_entities::{
@@ -67,6 +71,8 @@ use marshal_entities::{
     WakeWatcher,
 };
 use myko::core::item::Eventable;
+
+use super::bindings_file;
 use myko_auth::{
     AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer, EventChange, OperationKind,
     Principal,
@@ -80,14 +86,84 @@ pub fn principal_key(principal: &Principal) -> String {
     format!("{}\u{0}{}", principal.issuer, principal.subject)
 }
 
+/// The bindings file's name, in the pairing store's directory (MAR-145).
+pub const BINDINGS_FILE: &str = "bindings";
+
 /// How long a released session's principal is remembered, for succession.
 const FORMER_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Which principal holds each session id, and held each released one.
+///
+/// MAR-145: with a file (see [`Table::persisted`]), both maps are written to
+/// it after every change and read back at start, so a daemon restart doesn't
+/// forget who holds what (MAR-83's gap: until each session's next hook, any
+/// token could claim it, and its owner was then refused).
 #[derive(Debug, Default)]
 pub struct Table {
     owners: Mutex<HashMap<Arc<str>, String>>,
     former: Mutex<HashMap<Arc<str>, (String, i64)>>,
+    file: Option<PathBuf>,
+    /// One write at a time, each of the whole table, so the last one wins.
+    saving: Mutex<()>,
+    /// The last write failed: said once, and said again when one succeeds.
+    write_failed: AtomicBool,
+}
+
+/// Who may claim a session whose row exists but whose holder isn't known:
+/// one from before the bindings were kept (MAR-145).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Legacy {
+    /// Only this principal (its key), the one the row's host names.
+    Only(String),
+    /// Nobody: the row's host names neither a paired machine nor this host.
+    /// The value is the host, for the log line.
+    Nobody(String),
+}
+
+type LegacyCheck = dyn Fn(&str) -> Option<Legacy> + Send + Sync;
+static LEGACY: OnceLock<Box<LegacyCheck>> = OnceLock::new();
+
+/// Install the daemon's answer to "who may claim this session, if its holder
+/// isn't known?": `None` for a session with no row yet (a new one, which its
+/// first claimer takes), else a [`Legacy`]. Once.
+pub fn install_legacy_check(check: impl Fn(&str) -> Option<Legacy> + Send + Sync + 'static) {
+    let _ = LEGACY.set(Box::new(check));
+}
+
+fn legacy(session: &str) -> Option<Legacy> {
+    LEGACY.get().and_then(|check| check(session))
+}
+
+/// Who may claim a session nobody is known to hold, from its row's host
+/// (MAR-145): this host's own principal if the host is this one, a paired
+/// machine whose name it is, or nobody. Names compare without case or a
+/// `.local` suffix, so a row from `a1.local` goes to the machine paired as
+/// `a1`. A host session can declare any host name, but only a paired
+/// machine's row has its name attested, so a row naming a machine goes to
+/// that machine and never to this host.
+#[must_use]
+pub fn legacy_holder(
+    row_host: Option<&str>,
+    this_host: &str,
+    paired: &[String],
+    local: &str,
+) -> Legacy {
+    let host = row_host.map(crate::cleanup::bare_host).unwrap_or_default();
+    if host.is_empty() {
+        return Legacy::Nobody(String::new());
+    }
+    if let Some(machine) = paired.iter().find(|m| crate::cleanup::bare_host(m) == host) {
+        return Legacy::Only(format!("{}\u{0}{machine}", crate::pairing::ISSUER));
+    }
+    if host == crate::cleanup::bare_host(this_host) {
+        return Legacy::Only(local.to_owned());
+    }
+    Legacy::Nobody(host)
+}
+
+/// Who `key` is, for a log line: the machine's name, or the issuer and subject.
+fn who_is(key: &str) -> String {
+    key.replace('\u{0}', "/")
 }
 
 impl Table {
@@ -99,14 +175,40 @@ impl Table {
     /// anonymous caller (`None`) can't hold anything.
     fn claim(&self, who: Option<&str>, session: &str) -> Result<(), AuthError> {
         let who = who.ok_or(AuthError::Forbidden)?;
-        let mut owners = self.lock();
-        match owners.get(session) {
-            Some(owner) if owner != who => Err(AuthError::Forbidden),
-            _ => {
-                owners.insert(Arc::from(session), who.to_owned());
-                Ok(())
+        {
+            let mut owners = self.lock();
+            match owners.get(session) {
+                Some(owner) if owner != who => return Err(AuthError::Forbidden),
+                Some(_) => return Ok(()),
+                None => {}
             }
+            // A row whose holder isn't known (from before the bindings were
+            // kept) goes only to the principal its host names (MAR-145).
+            match legacy(session) {
+                Some(Legacy::Only(key)) if key != who => {
+                    log::warn!(
+                        "[auth] session {session} predates the kept bindings and its host names {}; \
+                         refused for {}",
+                        who_is(&key),
+                        who_is(who)
+                    );
+                    return Err(AuthError::Forbidden);
+                }
+                Some(Legacy::Nobody(host)) => {
+                    log::warn!(
+                        "[auth] session {session} predates the kept bindings and its host {host:?} \
+                         is neither a paired machine nor this host; refused for {} until it's \
+                         forgotten (marshal-daemon forget)",
+                        who_is(who)
+                    );
+                    return Err(AuthError::Forbidden);
+                }
+                _ => {}
+            }
+            owners.insert(Arc::from(session), who.to_owned());
         }
+        self.save();
+        Ok(())
     }
 
     fn must_own(&self, who: Option<&str>, session: &str) -> Result<(), AuthError> {
@@ -128,10 +230,99 @@ impl Table {
         let Some(owner) = self.lock().remove(session) else {
             return false;
         };
-        let mut former = self.former.lock().unwrap_or_else(PoisonError::into_inner);
-        former.retain(|_, (_, at)| now_ms - *at <= FORMER_MS);
-        former.insert(Arc::from(session), (owner, now_ms));
+        {
+            let mut former = self.former.lock().unwrap_or_else(PoisonError::into_inner);
+            former.retain(|_, (_, at)| now_ms - *at <= FORMER_MS);
+            former.insert(Arc::from(session), (owner, now_ms));
+        }
+        self.save();
         true
+    }
+
+    /// The table kept in `file`: read from it now, and written to it after
+    /// every change. A file that's missing (a first start) or can't be read
+    /// or parsed gives an empty table, said in the journal, never a refusal
+    /// to start; rows nobody is known to hold then follow [`Legacy`].
+    #[must_use]
+    pub fn persisted(file: &Path) -> Self {
+        let (owners, former) = match std::fs::read_to_string(file) {
+            Ok(text) => match bindings_file::parse(&text) {
+                Ok(maps) => {
+                    log::info!(
+                        "[auth] read {} session holders (and {} released ones) from {}",
+                        maps.0.len(),
+                        maps.1.len(),
+                        file.display()
+                    );
+                    maps
+                }
+                Err(why) => {
+                    log::error!(
+                        "[auth] the session bindings file {} can't be parsed ({why}): no holders \
+                         are known, so sessions from before this start go only to the machine \
+                         their row names",
+                        file.display()
+                    );
+                    Default::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                log::info!(
+                    "[auth] no session bindings file at {} yet: sessions from before this start \
+                     go only to the machine their row names",
+                    file.display()
+                );
+                Default::default()
+            }
+            Err(e) => {
+                log::error!(
+                    "[auth] the session bindings file {} can't be read ({e}): no holders are \
+                     known, so sessions from before this start go only to the machine their row \
+                     names",
+                    file.display()
+                );
+                Default::default()
+            }
+        };
+        Self {
+            owners: Mutex::new(owners),
+            former: Mutex::new(former),
+            file: Some(file.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// Write the whole table to its file, if it has one. A failure is said,
+    /// and the next write, of the whole table again, heals it.
+    fn save(&self) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        let _one_at_a_time = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let owners = self.lock().clone();
+        let former = self
+            .former
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match bindings_file::write(file, &bindings_file::render(&owners, &former)) {
+            Ok(()) => {
+                if self.write_failed.swap(false, Ordering::Relaxed) {
+                    log::info!(
+                        "[auth] the session bindings file {} is written again",
+                        file.display()
+                    );
+                }
+            }
+            Err(e) => {
+                self.write_failed.store(true, Ordering::Relaxed);
+                log::error!(
+                    "[auth] couldn't write the session bindings file {} ({e}); the holders stand \
+                     in memory, and the next change writes them all",
+                    file.display()
+                );
+            }
+        }
     }
 
     /// The key of whoever holds `session`, or held it within the last day.
@@ -205,6 +396,13 @@ impl<A: Authorizer> SessionBinding<A> {
             local: local.map(principal_key),
             table: Arc::default(),
         }
+    }
+
+    /// Keep the table in `file` (MAR-145): read it now, write it on change.
+    #[must_use]
+    pub fn persisted_in(mut self, file: &Path) -> Self {
+        self.table = Arc::new(Table::persisted(file));
+        self
     }
 
     #[must_use]
@@ -1090,6 +1288,93 @@ mod tests {
         assert_eq!(same_principal("codex-3", "nobody"), Some(false));
         *installed() = None;
         assert_eq!(same_principal("codex-3", "codex-3"), None, "plain mode");
+    }
+
+    #[test]
+    fn a_row_nobody_is_known_to_hold_goes_to_the_machine_it_names() {
+        let local = format!(
+            "{}\u{0}{}",
+            crate::pairing::ISSUER,
+            crate::pairing::LOCAL_NAME
+        );
+        let paired = vec!["a1".to_string(), "desk".to_string()];
+        let machine = |m: &str| Legacy::Only(format!("{}\u{0}{m}", crate::pairing::ISSUER));
+        assert_eq!(
+            legacy_holder(Some("a1"), "Murph", &paired, &local),
+            machine("a1")
+        );
+        assert_eq!(
+            legacy_holder(Some("A1.local"), "Murph", &paired, &local),
+            machine("a1")
+        );
+        assert_eq!(
+            legacy_holder(Some("murph"), "Murph", &paired, &local),
+            Legacy::Only(local.clone())
+        );
+        assert_eq!(
+            legacy_holder(Some("Murph.local."), "Murph", &paired, &local),
+            Legacy::Only(local.clone())
+        );
+        assert_eq!(
+            legacy_holder(Some("elsewhere"), "Murph", &paired, &local),
+            Legacy::Nobody("elsewhere".into())
+        );
+        assert_eq!(
+            legacy_holder(None, "Murph", &paired, &local),
+            Legacy::Nobody(String::new())
+        );
+        // A paired machine named like this host still wins: its name is attested.
+        let same = vec!["murph".to_string()];
+        assert_eq!(
+            legacy_holder(Some("murph"), "Murph", &same, &local),
+            machine("murph")
+        );
+    }
+
+    #[test]
+    fn a_persisted_table_reads_back_what_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bindings");
+        let laptop = format!("{}\u{0}laptop", crate::pairing::ISSUER);
+        {
+            let table = Table::persisted(&file);
+            assert!(table.is_empty());
+            table.claim(Some(&laptop), "s-1").unwrap();
+            table.claim(Some(&laptop), "s-2").unwrap();
+            assert!(table.release("s-2"));
+        }
+        let again = Table::persisted(&file);
+        assert_eq!(again.owner_of("s-1").as_deref(), Some(laptop.as_str()));
+        assert_eq!(again.owner_of("s-2"), None);
+        assert_eq!(
+            again.owner_or_former("s-2").as_deref(),
+            Some(laptop.as_str())
+        );
+        // Damaged, it's empty, never half read.
+        std::fs::write(&file, "v1\nheld\ts-1\n").unwrap();
+        assert!(Table::persisted(&file).is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_heals_on_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        let laptop = format!("{}\u{0}laptop", crate::pairing::ISSUER);
+        // Its directory is a file: every write fails, and the claims still stand.
+        let table = Table::persisted(&blocker.join("bindings"));
+        table.claim(Some(&laptop), "s-1").unwrap();
+        assert!(table.write_failed.load(Ordering::Relaxed));
+        assert_eq!(table.owner_of("s-1").as_deref(), Some(laptop.as_str()));
+        // Moved somewhere writable, the next change writes the whole table.
+        let table = Table {
+            file: Some(dir.path().join("bindings")),
+            ..Table::default()
+        };
+        table.claim(Some(&laptop), "s-1").unwrap();
+        table.claim(Some(&laptop), "s-2").unwrap();
+        let read = Table::persisted(&dir.path().join("bindings"));
+        assert_eq!(read.len(), 2);
     }
 
     #[test]

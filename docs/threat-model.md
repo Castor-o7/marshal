@@ -80,11 +80,21 @@ Pairing the same name again does the same to the old token. The sessions the mac
 held leave the roster on the cleanup sweeper's next tick (3 s), each with a `[cleanup] dropped
 session SID: its machine NAME's pairing was revoked` line; mail waiting for them stays, and is
 offered again if the machine is paired again (MAR-138). A session is dropped for who holds it, not
-for the host it declares, so a host session calling itself by the machine's name stays. The
-limit: after a daemon restart, who holds which session is unknown until each session's next hook
-(MAR-83, below), so a machine revoked in that window keeps its rows until the reconnect grace ends
-(20 minutes for another host's). Only hashes of tokens are stored, so the daemon's files can't be
-used to connect.
+for the host it declares, so a host session calling itself by the machine's name stays. Who holds
+each session is kept across restarts (MAR-145, below), so a machine unpaired while the daemon was
+down loses its sessions on the sweeper's first pass after start, with the same line. Until that
+pass (the store's replay plus at most 3 s), the rows are on the roster, but the machine's token
+is refused, so it can't act through them. Only hashes of tokens are stored, so the daemon's files
+can't be used to connect.
+
+**Who holds which session, on disk.** `<state>/pairing/bindings` (MAR-145) maps each session id to
+the principal holding it (a paired machine's name, or the host's `(local)`), plus the released
+ones succession remembers for a day. It holds no token and no hash. Reading it tells you which
+machine holds which session, which the roster's attested hosts already show to any paired
+machine. It's written owner-only, by rename, after every claim and release, and read before either
+listener serves a request. A file that can't be read or parsed is said in the journal and taken as
+"no holders known". It never stops the daemon starting. A failed write is said, and the next
+change writes the whole table again.
 
 ## What the journal records
 
@@ -136,9 +146,24 @@ Honest, and each with where it closes.
   network that's the operator's own traffic; on anything else it isn't acceptable. MAR-90:
   per-principal read scoping, off unless configured.
 
-- **After a daemon restart, who holds which session is forgotten** while the sessions persist (the
-  binding table is in memory). Until each owner's next hook, any paired token could claim a
-  surviving id. MAR-83's succession work is where this closes.
+- **A session nobody is known to hold goes to the machine its row names.** Closed by MAR-145.
+  Before it, who held each session was forgotten at every restart, and until a session's next
+  hook any token, the host's own included, could claim it and lock its owner out (the 12-18
+  rehearsal showed it). Now the holders are kept on disk (above). A row with no known holder is
+  one from before MAR-145, one registered in plain mode before TLS was turned on, or one whose
+  file was lost. It can be claimed only by the paired machine its row's host names, or, if the
+  host is this one, by the host's own principal. Names are compared without case or `.local`, so
+  `a1.local` goes to the machine paired as `a1`. A row naming neither is refused to everyone until
+  it's reaped or forgotten (`marshal-daemon forget`), with a journal line saying so. The limit: a
+  row's host is attested only for a paired machine. So a host session that had declared some
+  other machine's name before MAR-145 can't be taken back by the host. It waits for the reap.
+  The host compared is the daemon's own hostname. So a local session whose shim was started
+  with a different `MARSHAL_HOST` has a row naming neither this host nor a paired machine. After
+  the first start with MAR-145 it's refused, with a journal line naming its host, until it's
+  forgotten: `marshal-daemon forget <session>` drops the row. Once the forget hold ends (10
+  minutes, `MARSHAL_FORGET_HOLD_SECS`), the session's next hook registers it afresh, held by its
+  caller. A session registered after MAR-145 is held by whoever
+  registered it, whatever host it declares, so this applies only to rows that predate the file.
 - **Connection caps and send allowances are off unless configured** (MAR-88). With them unset, one
   paired machine can open as many connections and send as many messages as it likes.
   `MARSHAL_MAX_CONNECTIONS` and `MARSHAL_MAX_CONNECTIONS_PER_PEER` cap the open connections in
