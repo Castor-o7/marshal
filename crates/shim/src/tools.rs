@@ -121,23 +121,7 @@ impl Handler for CoordHandler {
             // connection. An agent's first call can come before the shim's
             // registration lands, so hold it briefly rather than fail it
             // (MAR-43, from muster's MUS-72 and MUS-78).
-            wait_until_registered(&host).await;
-            // The hold can pass on a row still bound to an earlier connection
-            // for this session (one that died and the sweeper hasn't cleared),
-            // and the daemon then refuses the write. A refused write stored
-            // nothing, so send the session again and retry it once (MUS-79).
-            let resend = || {
-                log::warn!(
-                    "[marshal-shim] {name} was refused as unregistered; sending the session again and retrying once"
-                );
-                resend_session(&host);
-            };
-            retry_once_if_unbound(
-                || dispatch_tool(&host, &name, &args),
-                resend,
-                UNBOUND_RETRY_AFTER,
-            )
-            .await
+            as_registered(&host, &name, || dispatch_tool(&host, &name, &args)).await
         })
     }
 
@@ -150,7 +134,19 @@ impl Handler for CoordHandler {
                 "whoami" => Ok(read_whoami(&host, &uri, &parsed.query)),
                 "roster" => Ok(read_roster(&host, &uri)),
                 "rooms" => Ok(read_rooms(&host, &uri)),
-                "messages" => read_messages(&host, &uri, &parsed.query).await,
+                // The daemon finds whose mail to read by this connection's
+                // binding, so a read before the registration lands (just after
+                // connecting, or a daemon restart) is refused `[unregistered]`
+                // the way an early write is. Hold it, and retry once, the same
+                // way (MAR-131, from muster's MUS-114). Under Codex the reader is
+                // named by `asSession`, so there's no binding to wait for.
+                "messages" if host.is_codex => read_messages(&host, &uri, &parsed.query).await,
+                "messages" => {
+                    as_registered(&host, "marshal://messages", || {
+                        read_messages(&host, &uri, &parsed.query)
+                    })
+                    .await
+                }
                 other => Err(ResourceError {
                     code: METHOD_NOT_FOUND,
                     message: format!("no resource at 'marshal://{other}'"),
@@ -1088,6 +1084,30 @@ async fn dispatch_tool(
             data: None,
         }),
     }
+}
+
+/// Run `call` as this session: wait until it's registered (bound to a live
+/// connection), then run it, and if the daemon still refuses it as unbound,
+/// send the session again and retry once. The hold can pass on a row still
+/// bound to an earlier connection for this session (one that died and the
+/// sweeper hasn't cleared). A refused call stored nothing, so the retry is
+/// safe (MUS-79); `what` names it in the log.
+async fn as_registered<T, Fut>(
+    host: &ToolHost,
+    what: &str,
+    call: impl Fn() -> Fut,
+) -> Result<T, ToolError>
+where
+    Fut: std::future::Future<Output = Result<T, ToolError>>,
+{
+    wait_until_registered(host).await;
+    let resend = || {
+        log::warn!(
+            "[marshal-shim] {what} was refused as unregistered; sending the session again and retrying once"
+        );
+        resend_session(host);
+    };
+    retry_once_if_unbound(call, resend, UNBOUND_RETRY_AFTER).await
 }
 
 /// Send this session's row again, from the shim's current copy.
