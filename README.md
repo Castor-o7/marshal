@@ -447,10 +447,10 @@ echo ws://10.0.0.5:6155 > ~/.config/marshal/daemon-address
 The file reaches every part of the shim: the MCP server and the Claude Code and Codex hooks. The hooks
 find the hook listener from the same address (`ws://host:6155` gives `http://host:6156`;
 `MARSHAL_BASE_URL` overrides that, for a non-default hook port). Exporting `MARSHAL_DAEMON_ADDRESS` in
-the shell that launches the harness works as well, provided no file is in the way. Pinning the address
-in a per-project `.mcp.json` `env` reaches the MCP server only: Claude Code doesn't hand that `env` to
-its hooks, so they fall back to `localhost:6156` and no mail arrives between turns. Use the file or
-the shell instead.
+the shell that launches the harness works as well, provided no file is in the way. A per-project `.mcp.json`
+`env` is for the MCP server it configures. The hooks are separate `marshal-shim claude-hook` commands
+that read only the `daemon-address` file and their own environment, and with neither they use
+`localhost:6156`. So prefer the file, or the shell, which both reach.
 
 The address may be given with or without `/myko` (and with or without `ws://`): the shim dials
 `/myko` either way, the only path the daemon serves.
