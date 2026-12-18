@@ -1,0 +1,5 @@
+# MAR-135: every story's pull request appends its entry at the end of the roadmap, so any two
+# collide. A union merge keeps both sides' lines. Local git honours this (a merge-in, or a merge
+# made locally and pushed); GitHub's own merge button doesn't (tested 12-18, #154/#155).
+# scripts/ci/test_roadmap.py fails if a merge ever leaves a story's entry twice.
+docs/roadmap.md merge=union
