@@ -696,6 +696,13 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `unknown` still 60 s; the grace follows the host, not the peer address, so a remote host through a loopback
   tunnel is still remote; the README says so, with the trade-off that a dead remote row lingers up to 20 minutes;
   with cleanup tests of each.
+- [ ] **MAR-117: Marshal's CI runs on Murph too.** From Josh's "stop the broken local CI runner please, then repair
+  it" (12-17): Marshal had no `.ci/local.toml` on main, so ci-local had nothing to run for it (Rally's RAL-144
+  branch for it, bf291124, never merged). Done when: `.ci/local.toml` lists every `ci.yml` job, with `check`,
+  `windows-cross-check`, `conformance` and `dependency-audit` run as the workflow runs them (nextest plus doctests,
+  pinned tools) and `windows-native-wake` `manual` with why; `hosted_runs` set (both run); the runner's drift check
+  passes; each job passes under the runner's own `run` away from the live service; and docs/ci-local.md says which
+  jobs run here and why.
 - [ ] **MAR-111: Docs: A remote client's address, and what to check when it can't connect.** From the a1
   outage (2026-12-17): a1 couldn't reach Murph after Murph came back from a reboot on another DHCP address
   (192.168.1.241 had been taken by another device, so Murph took .245); every shim, 0.60.2 to upstream 0.70.0,

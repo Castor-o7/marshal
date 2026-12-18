@@ -140,8 +140,18 @@ impl Drop for FakeAppServer {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
+        // A server still waiting for the bridge (it never connected, so the
+        // test has already failed) can't see `shutdown`: joining it would turn
+        // that failure into a hang until the runner's timeout (MAR-117). It's
+        // left to end with the test process.
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let deadline = Instant::now() + CLEANUP_TIMEOUT;
+            while !thread.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
