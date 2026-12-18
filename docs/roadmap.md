@@ -924,7 +924,8 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
 - [ ] **Under auth, a holder's own myko `DeleteSession` never answers.** Found writing MAR-147's tests,
   and on main before it: in `tests/session_binding.rs`'s harness, an allowed `DeleteSession` gets no
   reply in 10 s and leaves the row; in plain mode it answers and deletes. `launch first_task` sends
-  one. Cause not found yet.
+  one. The cause and fix are MAR-152 (soaring-oasis): myko authorizes a command twice, and MAR-141's
+  check released the ids on the first pass, so the second refused and myko returned silently.
 - [ ] **Keep accepting the shim's `DeleteSession` until v0.60.2 is gone.** It sends one on exit and on
   id drift; refusing it would leave its row (or an old-id ghost) until the grace. A shim from MAR-143
   on leaves through `LeaveSession` and sends `DeleteSession` only to an older daemon.
