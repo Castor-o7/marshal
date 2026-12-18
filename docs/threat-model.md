@@ -137,10 +137,12 @@ Honest, and each with where it closes.
   loopback. Anyone with loopback access to the host is already inside the local trust boundary.
 - **The local token is a loopback trust boundary.** Its file is owner-only; a shared host where
   another account can read the operator's config directory has no defence here.
-- **An accepted hook request leaves no line**, on 6156 or through the front on 6155 (MAR-122).
-  Hook requests come with every tool call, so they aren't logged one by one; a refused one is (an
-  `Origin`, a 401, a failed TLS handshake). In plain mode, with no tokens, a device that reached
-  either port could post hooks unrecorded. Through the front, the hook listener sees the front's
-  loopback address, not the client's; it uses no peer address, and the token is what it checks.
+- **An accepted hook request leaves no line unless it adds a session**, on 6156 or through the
+  front on 6155 (MAR-122). Hook requests come with every tool call, so they aren't logged one by
+  one; a refused one is (an `Origin`, a 401, a failed TLS handshake), and so is one that registers a
+  new session (MAR-127, above). In plain mode, with no tokens, a device that reached either port
+  could post hooks for a session it had already registered, unrecorded. Through the front, the hook
+  listener sees the front's loopback address, not the client's, so the new-session line names
+  `127.0.0.1` for those until the front passes the client's address on; the token is what it checks.
 - **Not yet run outside loopback tests**: no IPv6 run, no Windows run of TLS or pairing, not yet on
   Murph with a real paired machine.
