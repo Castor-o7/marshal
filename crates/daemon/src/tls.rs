@@ -185,7 +185,7 @@ async fn forward(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))
         .and_then(|done| done);
-    let mut tls = match handshake {
+    let tls = match handshake {
         Ok(tls) => tls,
         Err(e) => {
             // MAR-112: a peer that can't complete the handshake (a wrong pin,
