@@ -837,3 +837,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   UNREACHABLE when the link is down; without one (no session, a stale heartbeat, or a shim from before this) it still
   probes; the front's refusal for a connection that sends nothing stays, since it's what shows a port scan; a test
   renders against a listener that counts connections (none with a fresh heartbeat, one without), and it fails on main.
+- [ ] **MAR-135: The roadmap merges as a union.** From the night of 12-17: every Marshal PR appends its entry at the
+  end of `docs/roadmap.md`, so each merge put the others behind main (about fifteen roadmap-only merge-ins and
+  re-reads, lucid-stag's count). Tested: GitHub's merge button ignores `merge=union` (#154/#155); local git honours
+  it. Done when: `.gitattributes` gives `docs/roadmap.md merge=union`, so a merge-in, or a merge made locally and
+  pushed, keeps both appended entries; `scripts/ci/test_roadmap.py`, run by `check`, fails when a story's entry
+  appears twice (what a union merge does to an entry both sides edited), with MAR-78 and MAR-79 named as already
+  twice before this, for the roadmap's owner to settle.
