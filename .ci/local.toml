@@ -45,9 +45,7 @@ cargo flux run lint
 # which nextest skips.
 nextest="$tools/cargo-nextest-0.9.154/bin/cargo-nextest"
 [ -x "$nextest" ] || cargo install --locked cargo-nextest --version 0.9.154 --root "$tools/cargo-nextest-0.9.154"
-# One test thread per CPU the scope allows (cpu above), not per CPU on Murph (24): at 24 the shim's
-# 5 s startup waits timed out under the throttling (MAR-117).
-"$nextest" nextest run --workspace --no-fail-fast --test-threads 6
+"$nextest" nextest run --workspace --no-fail-fast
 cargo test --workspace --doc
 # Native embedding-agent registration and reconnect.
 cargo build -p marshal-daemon -p marshal-shim --bins
