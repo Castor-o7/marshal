@@ -288,14 +288,14 @@ pub fn sweep_memberships(ctx: &MykoServerContext) {
     ) else {
         return;
     };
-    let live: HashSet<Arc<str>> = sessions
+    let live: HashMap<Arc<str>, Session> = sessions
         .entries()
         .materialize()
         .get()
         .into_iter()
-        .map(|(id, _)| id)
+        .filter_map(|(id, item)| downcast_item::<Session>(&item).map(|s| (id, s)))
         .collect();
-    let adhoc: HashSet<Arc<str>> = ctx
+    let rooms: HashMap<Arc<str>, Room> = ctx
         .registry
         .get(Room::ENTITY_NAME_STATIC)
         .map(|rooms| {
@@ -304,19 +304,42 @@ pub fn sweep_memberships(ctx: &MykoServerContext) {
                 .materialize()
                 .get()
                 .into_iter()
-                .filter(|(_, item)| {
-                    downcast_item::<Room>(item).is_some_and(|r| matches!(r.kind, RoomKind::Adhoc))
-                })
-                .map(|(id, _)| id)
+                .filter_map(|(id, item)| downcast_item::<Room>(&item).map(|r| (id, r)))
                 .collect()
         })
         .unwrap_or_default();
+    let adhoc: HashSet<Arc<str>> = rooms
+        .iter()
+        .filter(|(_, r)| matches!(r.kind, RoomKind::Adhoc))
+        .map(|(id, _)| id.clone())
+        .collect();
     let mut awaiting: Option<HashSet<Arc<str>>> = None;
     for (id, item) in members.entries().materialize().get() {
         let Some(member) = downcast_item::<RoomMember>(&item) else {
             continue;
         };
-        if live.contains(&member.session_id.0) {
+        if let Some(session) = live.get(&member.session_id.0) {
+            // A live session in an anchor room it no longer belongs in: an old `project:` room
+            // from before it moved, or an `op:` room from before its operator changed (MAR-153).
+            // The saga leaves them as a session's row changes; this covers rows it hasn't seen
+            // change since, such as every worktree's room a long-lived session had joined.
+            if let Some(room) = rooms.get(&member.room_id.0)
+                && crate::auto_rooms::is_stale_anchor(session, room)
+            {
+                match ctx.del_by_id(RoomMember::ENTITY_NAME_STATIC, &id) {
+                    Ok(()) => log::info!(
+                        "[cleanup] {} left {}: no longer its {}",
+                        member.session_id.0,
+                        member.room_id.0,
+                        if member.room_id.0.starts_with("op:") {
+                            "operator"
+                        } else {
+                            "project"
+                        }
+                    ),
+                    Err(e) => log::warn!("[cleanup] removing room member {id} failed: {e}"),
+                }
+            }
             continue;
         }
         if adhoc.contains(&member.room_id.0)
