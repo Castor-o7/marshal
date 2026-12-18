@@ -198,15 +198,18 @@ Honest, and each with where it closes.
 - **In plain mode, a client may write or delete any Session row, and nothing records it.** A raw
   `Session` SET or DEL from a client, or myko's generated `DeleteSession`/`DeleteSessions`, can
   replace or remove another session's row, and none of them passes the Session write lock
-  (MAR-136). The opencode, pi and prime-agent plugins register this way today (MAR-142 moves
-  them); the shim and the web console register and leave through locked commands (MAR-143), and use
-  a raw event or `DeleteSession` only with a daemon that lacks them.
+  (MAR-136). Every current client (the shim, the web console since MAR-143, the plugins since
+  MAR-142) registers and leaves through locked commands, and sends a raw event or `DeleteSession`
+  only to a daemon that lacks them; v0.60.2's plugins and an older console bundle still send raw
+  events.
   It isn't refused because those clients would stop working. It isn't logged because myko asks an
   authorizer only when an auth provider is installed, and plain mode has none. Installing one to
   log would admit every plain connection as the same anonymous caller, with no peer, which can't
   tell one writer from another, and it would change the plain daemon's admission. Under pairing,
-  `SessionBinding` refuses these for a session the principal doesn't hold (MAR-80; the deletes
-  since MAR-141).
+  `SessionBinding` refuses every raw Session SET and DEL outright, the holder's own included
+  (MAR-147), with a journal line naming the command to use, and refuses the deletes for a session
+  the principal doesn't hold (MAR-141). A refused raw event gets no reply from myko, so the client
+  doesn't see it; the journal is where it shows.
 - **Run, and not yet run, outside loopback tests.** Run on scratch (12-18): pairing, hooks through
   the front, wakes, a daemon restart and a revoke between two network namespaces joined by a veth
   pair. That covers a paired machine over a real non-loopback link, an IPv6-only link (the
