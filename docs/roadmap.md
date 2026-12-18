@@ -902,3 +902,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `SessionBinding` sees the principal on every write, so a refused write to another's row can say who
   tried, one line per writer per minute through MAR-127's limiter. Tied to turning on TLS and pairing;
   plain mode can't do it (threat model).
+- [ ] **MAR-144: The threat model's "not yet run" line says what the 12-18 rehearsals ran.** From the TLS and
+  pairing turn-on rehearsals (lucid-stag, 12-18): the line still said "no IPv6 run". Two scratch rehearsals
+  between network namespaces ran pairing, hooks through the front, wakes, a restart and a revoke on an IPv6-only
+  link and with the store in Postgres. Done when: the line says what those covered (a non-loopback paired
+  machine, IPv6 with the v6 peer in the journal, a Postgres-backed restart keeping pairings, sessions and mail),
+  that the restart run showed MAR-83's gap happening, and what's still not run (macOS, Windows TLS and pairing,
+  a real Claude Code, on Murph with a real paired machine).
