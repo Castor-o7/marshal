@@ -216,6 +216,9 @@ pub struct Outcome {
     pub joined: join::Joined,
     /// The first task's message id, if a task was sent.
     pub task_message_id: Option<String>,
+    /// With a task: whether the daemon deleted the launcher's own row when
+    /// asked (MAR-158; under auth, MAR-152 made that answer).
+    pub launcher_row_deleted: Option<bool>,
 }
 
 /// Launch `plan` through `adapter` and wait for it to join. Nothing starts if
@@ -301,13 +304,13 @@ pub async fn launch(adapter: &dyn Adapter, plan: &Plan) -> Result<Outcome> {
     {
         eprintln!("warning: {}: {e:#}", store.path().display());
     }
-    let task_message_id = match &plan.task {
+    let sent = match &plan.task {
         None => None,
         Some(task) => {
             let operator = std::env::var("MARSHAL_OPERATOR").ok();
             let host = tmux::this_host();
             let body = first_task::labelled(task, &host, operator.as_deref(), &agent_id);
-            let id = first_task::send(
+            let sent = first_task::send(
                 &roster,
                 &joined.session_id,
                 body,
@@ -321,14 +324,15 @@ pub async fn launch(adapter: &dyn Adapter, plan: &Plan) -> Result<Outcome> {
                     joined.nickname, joined.session_id, launched.r#where
                 )
             })?;
-            Some(id)
+            Some(sent)
         }
     };
     Ok(Outcome {
         agent_id,
         launched,
         joined,
-        task_message_id,
+        task_message_id: sent.as_ref().map(|s| s.message_id.clone()),
+        launcher_row_deleted: sent.map(|s| s.launcher_row_deleted),
     })
 }
 

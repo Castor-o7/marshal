@@ -12,6 +12,10 @@
 //! - `HOME` and `XDG_*` under cargo's target temp dir.
 //!
 //! It is killed on drop.
+//!
+//! [`RealDaemon::from_env_tls`] starts it with `--tls` (MAR-158): `wss://` and
+//! `https://` on the same test ports, its certificate's fingerprint and the
+//! host's `local-token` read back for the test to give its clients.
 
 #![allow(dead_code)]
 
@@ -37,6 +41,11 @@ pub struct RealDaemon {
     pub log: PathBuf,
     /// A scratch folder for this daemon (its HOME), removed on drop.
     pub dir: PathBuf,
+    /// With `--tls`: the certificate's fingerprint, the pin a client needs.
+    pub fingerprint: Option<String>,
+    /// The daemon's config directory, `<dir>/config/marshal`. With `--tls`
+    /// its `local-token` is there: a client "on the same host" reads it.
+    pub config: PathBuf,
     child: Child,
 }
 
@@ -73,8 +82,24 @@ impl RealDaemon {
     /// or `None` if it isn't set.
     pub fn from_env_on(ip: IpAddr, hook_ip: IpAddr) -> Option<Self> {
         let bin = std::env::var_os(DAEMON_ENV).filter(|b| !b.is_empty())?;
-        let bin = PathBuf::from(bin);
-        assert!(bin.is_file(), "{DAEMON_ENV}={} isn't a file", bin.display());
+        Some(Self::start(PathBuf::from(bin), ip, hook_ip, false))
+    }
+
+    /// Start `bin` with `--tls` on 127.0.0.1, its listeners `wss://` and
+    /// `https://`, and wait for its fingerprint and local token.
+    pub fn start_tls(bin: PathBuf) -> Self {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        Self::start(bin, lo, lo, true)
+    }
+
+    /// [`Self::start_tls`] with the `MARSHAL_E2E_DAEMON` binary, or `None` if it isn't set.
+    pub fn from_env_tls() -> Option<Self> {
+        let bin = std::env::var_os(DAEMON_ENV).filter(|b| !b.is_empty())?;
+        Some(Self::start_tls(PathBuf::from(bin)))
+    }
+
+    fn start(bin: PathBuf, ip: IpAddr, hook_ip: IpAddr, tls: bool) -> Self {
+        assert!(bin.is_file(), "{} isn't a file", bin.display());
 
         let port = free_port(ip);
         let hook_port = loop {
@@ -95,6 +120,7 @@ impl RealDaemon {
         let hook_bind = SocketAddr::new(hook_ip, hook_port);
         assert!(!LIVE_PORTS.contains(&bind.port()) && !LIVE_PORTS.contains(&hook_bind.port()));
         let child = Command::new(&bin)
+            .args(if tls { &["--tls"][..] } else { &[][..] })
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &dir)
@@ -120,10 +146,18 @@ impl RealDaemon {
                 ip
             }
         };
+        let (ws, http) = if tls {
+            ("wss", "https")
+        } else {
+            ("ws", "http")
+        };
+        let config = dir.join("config").join("marshal");
         let mut daemon = Self {
-            address: format!("ws://{}:{port}", host_for_url(ip)),
-            hook_url: format!("http://{}:{hook_port}", host_for_url(hook_ip)),
+            address: format!("{ws}://{}:{port}", host_for_url(ip)),
+            hook_url: format!("{http}://{}:{hook_port}", host_for_url(hook_ip)),
             log,
+            fingerprint: None,
+            config,
             dir,
             child,
         };
@@ -146,7 +180,25 @@ impl RealDaemon {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        Some(daemon)
+        if tls {
+            // The fingerprint is written before the listeners bind, the
+            // local token at startup; both are read once there.
+            let print = daemon.dir.join("state/marshal/tls/fingerprint");
+            let token = daemon.config.join("local-token");
+            while !(print.is_file() && token.is_file()) {
+                assert!(
+                    started.elapsed() < READY,
+                    "marshal-daemon --tls wrote no {} or {} within {READY:?}:\n{}",
+                    print.display(),
+                    token.display(),
+                    daemon.log_text()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let text = std::fs::read_to_string(&print).expect("the fingerprint");
+            daemon.fingerprint = Some(text.trim().to_string());
+        }
+        daemon
     }
 
     /// The daemon's log so far.
