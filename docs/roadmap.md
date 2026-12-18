@@ -704,6 +704,30 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `.mcp.json` `env` doesn't reach the hooks, and has a checklist for a remote client that can't connect:
   `marshal-shim doctor`, the address in use, the daemon host's DHCP address, both ports and the host's
   firewall, the daemon's `[front]`/`[hook] refused` lines, and `allowed-senders`.
+- [ ] **MAR-114: A Claude waiter recovers from a wrong daemon address, and says when it can't.** From the a1
+  case (2026-12-17): trusty-ladybug's wait hook started while a1 still named the daemon's old address. A
+  waiter read the address once and retried it silently for as long as its session lived, holding the
+  session's lock, so every later Stop waiter gave up and the session couldn't be woken: wake `none`, two
+  messages unoffered. Reproduced in an isolated network namespace. Done when: a waiter reads the address
+  again after a failed poll; a new waiter that finds the lock held by one that can't reach its daemon asks
+  it to hand over (`waiter-<session>.failing` / `.yield` beside the lock) instead of exiting 0; a waiter out
+  of reach says so on stderr and, after three minutes (`MARSHAL_UNREACHABLE_NOTICE_SECS`), tells the session
+  once; the MCP shim declares `waiter_unreachable_since` and the roster shows wake `unreachable`, not
+  `none`; with tests of each (a unit test for the re-read, the binary for hand-over and notice,
+  `wake_state` for the roster) and the namespace repro passing: wrong address, corrected file, waiting
+  again without killing anything, and a held wait surviving a daemon restart.
+- [ ] **MAR-115: Hooks don't silently post to :6156 when the daemon address names another port.** From the
+  same investigation: the hook URL is `host:6156` whatever port the WebSocket address names, so a shim aimed
+  at a scratch daemon on another port posts its hooks to whatever listens on 6156, on Murph the live daemon
+  (it registered four stray sessions there). Taken up by jade-blenny's hooks-over-the-WebSocket-port work.
+  Done when: hooks go to the daemon address's own port, a non-default port never falls back to 6156, and a
+  test shows a shim aimed at another port never reaches 6156.
+- [ ] **MAR-116: Candidate: Plain mode registers hook sessions for anyone.** Observed 2026-12-17: the live hook
+  listener on `0.0.0.0:6156` accepted four session registrations from operator `codex`, with no token and any
+  host, cwd or operator, and they joined `everyone`. This is the plain-mode case the threat model names; the
+  answer is TLS and pairing (`--tls`), so it waits until that is scheduled (B5/B6). Done when: decided
+  with the operator, either Murph runs `--tls` with its machines paired, or plain mode's hook listener
+  refuses registrations from outside an allow list, with a test of each refusal.
 - [ ] **MAR-106: Later: The roster's liveness fields say what they measure.** From the 0xF triage (item 18;
   chipper-chipmunk finding 7): `last_activity_at`'s doc claimed periodic heartbeats, which don't exist, and a
   consumer measuring effort from `last_tool` or `pid` reads the shim. Done when: the docs on `Session.pid`,

@@ -81,6 +81,8 @@ fn view(
                     "git_branch": s.git_branch,
                     "pid": s.pid,
                     "channels_enabled": s.channels_enabled,
+                    // MAR-114: since when its wait hook can't reach the daemon.
+                    "waiter_unreachable_since": s.waiter_unreachable_since,
                     "harness": s.harness,
                     // MAR-119: the shim that registered it; "unknown" if it said none.
                     "shim": marshal_entities::shim_shown(s),
@@ -170,6 +172,7 @@ mod tests {
             current_task_at: None,
             shim_version: None,
             shim_commit: None,
+            waiter_unreachable_since: None,
             agent_id: None,
             harness: None,
             identity: None,

@@ -494,6 +494,7 @@ async fn serve() -> Result<()> {
         current_task_at: None,
         shim_version: Some(SHIM_VERSION.to_string()),
         shim_commit: shim_commit(),
+        waiter_unreachable_since: None,
         // MUS-3: the same harness and identity the hooks report, since this
         // SET replaces the row the hooks wrote.
         harness: Some(if is_codex { "codex" } else { "claude" }.to_string()),
@@ -861,6 +862,10 @@ async fn serve() -> Result<()> {
         // not `pushed_activity_at`, which tracks `last_activity_at`.
         let mut pushed_activity_changed_at: Option<i64> =
             session_for_publish.lock().unwrap().activity_at;
+        // MAR-114: whether this session's wait hook can reach the daemon, as
+        // its waiter's marker says. Seeded from registration (none).
+        let mut pushed_waiter_unreachable: Option<i64> =
+            session_for_publish.lock().unwrap().waiter_unreachable_since;
         // Consecutive ticks our own session was absent from the roster.
         let mut missing_from_roster: u32 = 0;
         loop {
@@ -1013,6 +1018,27 @@ async fn serve() -> Result<()> {
                     }
                     pushed_activity_changed_at = Some(at);
                 }
+            }
+
+            // The waiter can't report its own trouble: its hooks are what
+            // can't reach the daemon. This connection can, so it says so.
+            let waiter_unreachable =
+                codex_hook::waiter_failing_since(session_id_for_publish.0.as_ref());
+            if pushed_waiter_unreachable != waiter_unreachable {
+                log_if_refused(
+                    "waiter_unreachable_since",
+                    client_for_publish
+                        .send_command::<marshal_entities::SetSessionWaiterUnreachableSince, ()>(
+                            &marshal_entities::SetSessionWaiterUnreachableSince {
+                                id: session_id_for_publish.clone(),
+                                waiter_unreachable_since: waiter_unreachable,
+                            },
+                        ),
+                );
+                if let Ok(mut s) = session_for_publish.lock() {
+                    s.waiter_unreachable_since = waiter_unreachable;
+                }
+                pushed_waiter_unreachable = waiter_unreachable;
             }
 
             let last_activity_at = activity_for_publish.last_activity_ms();
@@ -1949,6 +1975,7 @@ mod tests {
                 current_task_at: None,
                 shim_version: None,
                 shim_commit: None,
+                waiter_unreachable_since: None,
                 harness: None,
                 identity: None,
             })

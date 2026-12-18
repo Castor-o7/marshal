@@ -357,6 +357,163 @@ fn second_waiter_for_a_session_exits_quietly() {
     assert!(second.stderr.is_empty());
 }
 
+/// A base URL nothing listens on.
+fn dead_base() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+fn spawn_waiter_at(
+    base: &str,
+    config: &std::path::Path,
+    lock_wait_secs: &str,
+    env: &[(&str, &str)],
+) -> std::process::Child {
+    let mut child = support::shim(support::shared_home())
+        .args(["claude-hook", "wait"])
+        .env("MARSHAL_BASE_URL", base)
+        .env("XDG_CONFIG_HOME", config)
+        .env("APPDATA", config)
+        .env("MARSHAL_WAITER_LOCK_WAIT_SECS", lock_wait_secs)
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn marshal-shim claude-hook wait");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(HOOK_INPUT.as_bytes())
+        .unwrap();
+    child
+}
+
+fn wait_for(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + within;
+    while !done() {
+        assert!(Instant::now() < until, "{what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_waiter_that_cant_reach_its_daemon_hands_over_to_a_newer_one() {
+    // MAR-114: a waiter polling an address that no longer reaches the daemon
+    // used to hold the session's lock for as long as the session lived, and
+    // every later waiter gave up on the lock and exited 0.
+    let config = temp_config("waiter-handover");
+    let mut old = spawn_waiter_at(&dead_base(), &config, "0", &[]);
+    let failing = config.join("marshal").join("waiter-itest-claude.failing");
+    wait_for(
+        "the failing waiter never recorded that it can't reach its daemon",
+        Duration::from_secs(10),
+        || failing.exists(),
+    );
+
+    let inbox = "<marshal_inbox count=\"1\">\n- from peer: hi\n</marshal_inbox>\n";
+    let (base, _seen) = fake_hook_listener(inbox);
+    let newer = spawn_waiter_at(&base, &config, "15", &[])
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(
+        newer.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&newer.stderr)
+    );
+    assert!(String::from_utf8(newer.stderr).unwrap().ends_with(inbox));
+
+    wait_for(
+        "the failing waiter didn't hand over",
+        Duration::from_secs(10),
+        || old.try_wait().unwrap().is_some(),
+    );
+    let old = old.wait_with_output().unwrap();
+    assert_eq!(old.status.code(), Some(0));
+    // Not delivering, it says what went wrong where Claude logs it.
+    let said = String::from_utf8(old.stderr).unwrap();
+    assert!(said.contains("retrying"), "{said}");
+    assert!(said.contains("taking over"), "{said}");
+    assert!(
+        !config
+            .join("marshal")
+            .join("waiter-itest-claude.yield")
+            .exists()
+    );
+    // The newer waiter reached its daemon, so the session isn't failing now.
+    assert!(!failing.exists());
+}
+
+#[test]
+fn a_waiter_that_cant_reach_its_daemon_tells_the_session_once() {
+    let config = temp_config("waiter-unreachable");
+    let notice = [("MARSHAL_UNREACHABLE_NOTICE_SECS", "1")];
+    let mut first = spawn_waiter_at(&dead_base(), &config, "0", &notice);
+    let woke = Instant::now() + Duration::from_secs(20);
+    while first.try_wait().unwrap().is_none() {
+        if Instant::now() > woke {
+            let _ = first.kill();
+            panic!("the waiter never told the session it can't reach its daemon");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let first = first.wait_with_output().unwrap();
+    let stderr = String::from_utf8(first.stderr).unwrap();
+    assert_eq!(first.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("can't reach its daemon"), "{stderr}");
+    assert!(stderr.contains("won't repeat"), "{stderr}");
+
+    // Stop starts the next waiter: still out of reach, but no second wake.
+    let mut second = spawn_waiter_at(&dead_base(), &config, "0", &notice);
+    thread::sleep(Duration::from_secs(8));
+    assert!(
+        second.try_wait().unwrap().is_none(),
+        "the second waiter woke the session again"
+    );
+    second.kill().unwrap();
+    let out = second.wait_with_output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("won't repeat"), "{stderr}");
+}
+
+#[test]
+fn mail_after_a_failed_poll_reaches_the_agent_without_the_waiters_diagnostics() {
+    // Claude shows the agent a wait hook's stderr when it exits 2, so what a
+    // waiter says about an earlier failure mustn't land in front of the inbox.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let inbox = "<marshal_inbox count=\"1\" ids=\"m1\">\n- from peer: hi\n</marshal_inbox>\n";
+    thread::spawn(move || {
+        // The first poll gets no answer at all.
+        drop(listener.accept().unwrap());
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{inbox}",
+            inbox.len()
+        )
+        .unwrap();
+        // The offered ack, if it comes, is answered by closing.
+        let _ = listener.accept();
+    });
+    let config = temp_config("waiter-quiet-delivery");
+    let mut child = spawn_waiter_at(&base, &config, "0", &[]);
+    wait_for(
+        "the waiter never delivered",
+        Duration::from_secs(20),
+        || child.try_wait().unwrap().is_some(),
+    );
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(!stderr.contains("retrying"), "{stderr}");
+    assert!(stderr.starts_with("<marshal_inbox"), "{stderr}");
+}
+
 fn boundary_listener(response: Vec<u8>, delay: Duration) -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

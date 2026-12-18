@@ -292,9 +292,12 @@ fn read_roster(host: &ToolHost, uri: &str) -> ResourceContent {
                 "last_tool": s.last_tool,
                 "last_tool_at": s.last_tool_at,
                 "last_seen_ms_ago": now_ms - s.last_activity_at.unwrap_or(s.connected_at),
-                // Would a message wake it? `waiting` is observed by the daemon; `channel`
-                // and `busy` are declared by the session, which can claim anything.
+                // Would a message wake it? `waiting` is observed by the daemon;
+                // `channel`, `unreachable` (its wait hook can't reach the daemon,
+                // MAR-114) and `busy` are declared by the session, which can claim
+                // anything.
                 "wake": marshal_entities::wake_state(s, &watchers, now_ms).as_str(),
+                "waiter_unreachable_since": s.waiter_unreachable_since,
                 // MUS-3: a role this session claims (`MARSHAL_IDENTITY`), which
                 // reaches it by name. Declared: any session can claim one.
                 "declared_role": s.identity.as_deref().filter(|i| *i != "none"),
@@ -1420,6 +1423,7 @@ mod tests {
             current_task_at: None,
             shim_version: None,
             shim_commit: None,
+            waiter_unreachable_since: None,
             harness: None,
             identity: None,
         })

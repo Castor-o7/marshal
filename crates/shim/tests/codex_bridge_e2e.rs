@@ -585,6 +585,7 @@ fn hook_session(id: &str, cwd: &str) -> Session {
         current_task_at: None,
         shim_version: None,
         shim_commit: None,
+        waiter_unreachable_since: None,
         harness: None,
         identity: None,
     }
