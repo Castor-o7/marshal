@@ -12,9 +12,6 @@ import unittest
 ROADMAP = pathlib.Path(__file__).resolve().parents[2] / "docs" / "roadmap.md"
 ENTRY = re.compile(r"^\s*- \[[ xX]\] \*\*([A-Z]+-\d+)\b", re.M)
 
-# Already twice before MAR-135, from hand-resolved merges, each with two different texts. Which one
-# stays is the roadmap owner's call; remove an id here once its entry is one again.
-KNOWN = {"MAR-78", "MAR-79"}
 
 
 def repeated(text: str) -> set[str]:
@@ -30,14 +27,9 @@ class RoadmapEntries(unittest.TestCase):
     def test_each_story_appears_once(self):
         found = repeated(ROADMAP.read_text(encoding="utf-8"))
         self.assertEqual(
-            found - KNOWN,
+            found,
             set(),
             "entries in docs/roadmap.md more than once (a union merge keeps both sides of an edited entry)",
-        )
-        self.assertEqual(
-            KNOWN - found,
-            set(),
-            "these are once again now; take them out of KNOWN",
         )
 
 

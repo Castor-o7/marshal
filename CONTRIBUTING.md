@@ -9,12 +9,15 @@ in Rally (`rally merge <STORY> --commit <merge>`).
 If main has moved and the pull request conflicts with it, merge main into the branch, push, send the watchman
 the new head and wait for their read of it before merging.
 
-### Trial: merging locally when only the roadmap conflicts (MAR-135, from 2026-12-18)
+### Proposed trial, not yet in force: merging locally when only the roadmap conflicts (MAR-135)
+
+**Not in force until the operator agrees**; the watchman has asked. Until this line says otherwise, merge
+every pull request the usual way above, even one whose only conflict is the roadmap.
 
 Every pull request appends its entry at the end of `docs/roadmap.md`, so any two collide there.
 `.gitattributes` makes the roadmap merge as a union, which keeps both entries, but GitHub's merge button
-ignores that (tested on #154/#155). As a trial, on Castor-o7/marshal only, the watchman allows merging
-such a pull request locally. The terms:
+ignores that (tested on #154/#155). As a trial, on Castor-o7/marshal only, the watchman proposes merging
+such a pull request locally. The terms, once in force:
 
 1. **Only** for a pull request that is verified at its head, green at that head, and whose **only**
    conflict with main is `docs/roadmap.md`. Anything else that conflicts goes the usual way above.

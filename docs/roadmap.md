@@ -154,14 +154,6 @@ launcher.
   `plugins/marshal-shim/hooks/hooks.json` once each; it changes nothing, and exits non-zero on any
   failure.
 - [ ] **MAR-78: Goal 3: A terminal's tell is named as a terminal on its machine.** Found in MAR-70:
-  each `marshal-shim tell` sends from a short-lived terminal session with a throwaway nickname, so
-  recipients took it for a new peer. Done when: a message records its sender's kind and machine from
-  the sender's roster row at send time; the hook inbox, the live-push banner and the MCP messages view
-  name a terminal's message as "a terminal on <machine>" from that record, never from the body; a peer
-  can't pose as a terminal by writing the prefix; and a sender that changes kind later doesn't relabel
-  earlier mail, with tests through the real hook listener (#99).
-
-- [ ] **MAR-78: Goal 3: A terminal's tell is named as a terminal on its machine.** Found in MAR-70:
   a recipient saw each `tell` as "from gusty-dorado", a throwaway nickname that's new on every run,
   and took it for a peer. Done when: the daemon records the sender's kind and machine on each message
   from the sender's own roster row at send time (`Message::from_kind`, `from_machine`); the inbox, the
@@ -292,14 +284,6 @@ launcher.
   session end and re-offered after 6 h, as for Claude; a plain `codex` with no bridge keeps today's
   behaviour unless such evidence exists for it too; and a live check kills Codex between its hook and
   the model, and the mail arrives once.
-- [ ] **MAR-79: Supporting: Design two-phase delivery, so mail taken mid-turn isn't lost.** Found in
-  MAR-70 and MAR-73: a Claude session's background `claude-hook wait` takes a message as soon as it's
-  sent, and the daemon records it read then, but Claude Code holds it until the turn ends. If the
-  session crashes or exits first, the message is marked read and never seen. Muster has the same
-  design. Done when: [two-phase-delivery.md](two-phase-delivery.md) proposes offering mail first and confirming it only at the
-  session's next hook (or another way to know the model saw it), covering Claude and Codex, MAR-3's
-  "never offered twice", restarts and succession (MAR-42), with what changes in the daemon and the
-  shim, for the watchman to take to Josh. Design only: no code.
 - [ ] **MAR-108: Supporting: A broadcast wakes a parked session, as a DM does.** Rally 0xF triage 6,
   part 1. A broadcast was ambient: it never woke anyone or showed at a hook, so a session parked
   waiting missed it until someone read the room. Done when: a broadcast of the last hour
@@ -845,7 +829,7 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   re-reads, lucid-stag's count). Tested: GitHub's merge button ignores `merge=union` (#154/#155); local git honours
   it. Done when: `.gitattributes` gives `docs/roadmap.md merge=union`, so a merge-in, or a merge made locally and
   pushed, keeps both appended entries; `scripts/ci/test_roadmap.py`, run by `check`, fails when a story's entry
-  appears twice (what a union merge does to an entry both sides edited), with MAR-78 and MAR-79 named as already
-  twice before this, for the roadmap's owner to settle; and the watchman's trial of merging locally when only the
+  appears twice (what a union merge does to an entry both sides edited), with no exceptions: MAR-78 and MAR-79 were
+  already twice, and each keeps the text its closing PR wrote (#99, #100), which matches its ledger title; and the watchman's trial of merging locally when only the
   roadmap conflicts is written in CONTRIBUTING.md, with `scripts/local_merge_check.py` to check that such a merge is
   the pull request's diff and nothing else, tested on a union merge, one with an extra line, and a wrong head.
