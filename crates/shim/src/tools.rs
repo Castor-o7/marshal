@@ -271,6 +271,10 @@ fn read_roster(host: &ToolHost, uri: &str) -> ResourceContent {
                 "cwd": s.cwd,
                 "git_branch": s.git_branch,
                 "current_task": s.current_task,
+                // MAR-118: when the status was set, by the daemon's clock, and its age, so
+                // a status from hours ago doesn't read as fresh. Absent when unknown.
+                "current_task_at": s.current_task_at,
+                "current_task_age_s": marshal_entities::status_age_s(s, now_ms),
                 "session_name": s.session_name,
                 "activity": s.activity,
                 "activity_at": s.activity_at,
@@ -295,6 +299,8 @@ fn read_roster(host: &ToolHost, uri: &str) -> ResourceContent {
                 // reaches it by name. Declared: any session can claim one.
                 "declared_role": s.identity.as_deref().filter(|i| *i != "none"),
                 "harness": s.harness,
+                // MAR-119: the shim that registered it, as it declared; "unknown" if none.
+                "shim": marshal_entities::shim_shown(s),
                 "rooms": rooms,
             })
         })
@@ -1411,6 +1417,9 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            current_task_at: None,
+            shim_version: None,
+            shim_commit: None,
             harness: None,
             identity: None,
         })

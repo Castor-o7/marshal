@@ -50,6 +50,9 @@ fn session(id: &str, client: &str) -> Session {
         channels_enabled: None,
         agent_id: None,
         acks_pushes: None,
+        current_task_at: None,
+        shim_version: None,
+        shim_commit: None,
         harness: None,
         identity: None,
     }

@@ -179,6 +179,9 @@ impl Cell {
                 project: None,
                 channels_enabled: None,
                 acks_pushes: None,
+                current_task_at: None,
+                shim_version: None,
+                shim_commit: None,
                 harness: None,
                 identity: None,
             })
