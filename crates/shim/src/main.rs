@@ -10,6 +10,19 @@
 //! 4. serves stdio MCP with a curated tool surface backed by the MykoClient.
 
 mod activity;
+
+/// This shim's version, recorded on its session's row for the roster (MAR-119).
+pub(crate) const SHIM_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The commit this shim was built from, when its build set `MARSHAL_BUILD_COMMIT`
+/// (MAR-119): `MARSHAL_BUILD_COMMIT=$(git rev-parse --short=12 HEAD) cargo build`.
+/// `None` for a build that didn't, so the roster says unknown rather than guess.
+pub(crate) fn shim_commit() -> Option<String> {
+    option_env!("MARSHAL_BUILD_COMMIT")
+        .map(str::trim)
+        .filter(|commit| !commit.is_empty())
+        .map(str::to_owned)
+}
 mod channels;
 mod codex_bridge;
 mod codex_hook;
@@ -478,6 +491,10 @@ async fn serve() -> Result<()> {
         // The drain task below acks each direct push once it is written to
         // Claude, so the daemon can leave it unread until then.
         acks_pushes: (!is_codex).then_some(true),
+        current_task_at: None,
+        shim_version: Some(SHIM_VERSION.to_string()),
+        shim_commit: shim_commit(),
+        waiter_unreachable_since: None,
         // MUS-3: the same harness and identity the hooks report, since this
         // SET replaces the row the hooks wrote.
         harness: Some(if is_codex { "codex" } else { "claude" }.to_string()),
@@ -499,6 +516,12 @@ async fn serve() -> Result<()> {
         .watch_query::<marshal_entities::GetAllRoomMembers>(marshal_entities::GetAllRoomMembers {});
     let nicknames_cell = client.watch_query::<marshal_entities::GetAllSessionNicknames>(
         marshal_entities::GetAllSessionNicknames {},
+    );
+    // The daemon's live connections (it doesn't persist them), for the
+    // registration self-check: a row bound to a connection that's gone is a
+    // lost registration (MAR-125).
+    let clients_cell = client.watch_query::<myko::entities::client::GetAllClients>(
+        myko::entities::client::GetAllClients {},
     );
     let wake_watchers_cell = client.watch_query::<marshal_entities::GetAllWakeWatchers>(
         marshal_entities::GetAllWakeWatchers {},
@@ -623,6 +646,7 @@ async fn serve() -> Result<()> {
         members_cell,
         nicknames_cell,
         wake_watchers_cell,
+        clients_cell,
     });
 
     // Clone: the liveness publisher below also needs the host (for the roster
@@ -845,6 +869,10 @@ async fn serve() -> Result<()> {
         // not `pushed_activity_at`, which tracks `last_activity_at`.
         let mut pushed_activity_changed_at: Option<i64> =
             session_for_publish.lock().unwrap().activity_at;
+        // MAR-114: whether this session's wait hook can reach the daemon, as
+        // its waiter's marker says. Seeded from registration (none).
+        let mut pushed_waiter_unreachable: Option<i64> =
+            session_for_publish.lock().unwrap().waiter_unreachable_since;
         // Consecutive ticks our own session was absent from the roster.
         let mut missing_from_roster: u32 = 0;
         loop {
@@ -898,7 +926,8 @@ async fn serve() -> Result<()> {
                 };
                 let sessions = host_for_publish.sessions_cell.get();
                 let empty = sessions.is_empty();
-                let present = registered_on_roster(&sessions, &me);
+                let present =
+                    registered_on_roster(&sessions, &host_for_publish.clients_cell.get(), &me);
                 // Health word for the statusline. "ok" when we're on the roster (or it
                 // hasn't synced yet — the statusline's own daemon probe covers a real
                 // outage); "unregistered" when the roster is populated but we're absent
@@ -997,6 +1026,27 @@ async fn serve() -> Result<()> {
                     }
                     pushed_activity_changed_at = Some(at);
                 }
+            }
+
+            // The waiter can't report its own trouble: its hooks are what
+            // can't reach the daemon. This connection can, so it says so.
+            let waiter_unreachable =
+                codex_hook::waiter_failing_since(session_id_for_publish.0.as_ref());
+            if pushed_waiter_unreachable != waiter_unreachable {
+                log_if_refused(
+                    "waiter_unreachable_since",
+                    client_for_publish
+                        .send_command::<marshal_entities::SetSessionWaiterUnreachableSince, ()>(
+                            &marshal_entities::SetSessionWaiterUnreachableSince {
+                                id: session_id_for_publish.clone(),
+                                waiter_unreachable_since: waiter_unreachable,
+                            },
+                        ),
+                );
+                if let Ok(mut s) = session_for_publish.lock() {
+                    s.waiter_unreachable_since = waiter_unreachable;
+                }
+                pushed_waiter_unreachable = waiter_unreachable;
             }
 
             let last_activity_at = activity_for_publish.last_activity_ms();
@@ -1172,14 +1222,28 @@ fn roster_miss_step(misses: u32, roster_empty: bool, present: bool) -> (u32, boo
     }
 }
 
-/// Whether the roster has our row and it's bound to a connection. A row with no
-/// `client_id` doesn't count: the daemon finds a caller by that binding, so every
-/// write would fail "no session on the roster" while the row looks fine. A hook
-/// that read the roster just before our SET landed can leave such a row.
-pub(crate) fn registered_on_roster(sessions: &[Arc<Session>], me: &SessionId) -> bool {
-    sessions
-        .iter()
-        .any(|s| &s.id == me && s.client_id.is_some())
+/// Whether the roster has our row and it's bound to a live connection. A row with
+/// no `client_id` doesn't count: the daemon finds a caller by that binding, so
+/// every write would fail "no session on the roster" while the row looks fine. A
+/// hook that read the roster just before our SET landed can leave such a row.
+///
+/// Nor does a row bound to a connection that's gone (MAR-125): after a daemon
+/// restart every row replays with its old `client_id`, so a registration lost on
+/// reconnect looked intact until the reap (20 min for a remote host). myko never
+/// tells a client its own connection's id, so the test is that the binding is
+/// among the daemon's live connections (`live_clients`, which it doesn't
+/// persist). An empty list is one not read yet, and then a binding is enough.
+pub(crate) fn registered_on_roster(
+    sessions: &[Arc<Session>],
+    live_clients: &[Arc<myko::entities::client::Client>],
+    me: &SessionId,
+) -> bool {
+    sessions.iter().any(|s| {
+        &s.id == me
+            && s.client_id.as_ref().is_some_and(|bound| {
+                live_clients.is_empty() || live_clients.iter().any(|c| c.id == *bound)
+            })
+    })
 }
 
 pub(crate) fn emit_session_set(
@@ -1930,15 +1994,39 @@ mod tests {
                 project: None,
                 channels_enabled: None,
                 acks_pushes: None,
+                current_task_at: None,
+                shim_version: None,
+                shim_commit: None,
+                waiter_unreachable_since: None,
                 harness: None,
                 identity: None,
             })
         };
-        assert!(registered_on_roster(&[row("me", Some("c"))], &me));
+        assert!(registered_on_roster(&[row("me", Some("c"))], &[], &me));
         // The row a hook leaves behind: on the roster, but writes can't find it.
-        assert!(!registered_on_roster(&[row("me", None)], &me));
+        assert!(!registered_on_roster(&[row("me", None)], &[], &me));
         // Someone else's bound row doesn't stand in for ours.
-        assert!(!registered_on_roster(&[row("other", Some("c"))], &me));
+        assert!(!registered_on_roster(&[row("other", Some("c"))], &[], &me));
+        // MAR-125: once the live connections are read, the binding must be one of them.
+        let live = |id: &str| {
+            Arc::new(myko::entities::client::Client {
+                id: myko::entities::client::ClientId(Arc::from(id)),
+                server_id: myko::entities::server::ServerId(Arc::from("server")),
+                address: None,
+                windback: None,
+            })
+        };
+        assert!(registered_on_roster(
+            &[row("me", Some("c"))],
+            &[live("c"), live("d")],
+            &me
+        ));
+        // Bound to a connection that's gone, as a row replayed after a restart is.
+        assert!(!registered_on_roster(
+            &[row("me", Some("gone"))],
+            &[live("c")],
+            &me
+        ));
     }
 
     #[test]

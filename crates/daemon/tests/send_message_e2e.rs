@@ -172,6 +172,10 @@ fn make_session(id: &str) -> Session {
         project: None,
         channels_enabled: None,
         acks_pushes: None,
+        current_task_at: None,
+        shim_version: None,
+        shim_commit: None,
+        waiter_unreachable_since: None,
         harness: None,
         identity: None,
     }

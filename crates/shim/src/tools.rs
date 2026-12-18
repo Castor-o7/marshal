@@ -51,6 +51,8 @@ pub struct ToolHost {
     pub nicknames_cell: Cell<Vec<Arc<marshal_entities::SessionNickname>>, CellImmutable>,
     /// Which sessions the daemon sees holding a wait, for the roster's `wake`.
     pub wake_watchers_cell: Cell<Vec<Arc<marshal_entities::WakeWatcher>>, CellImmutable>,
+    /// The daemon's live connections, for the registration check (MAR-125).
+    pub clients_cell: Cell<Vec<Arc<myko::entities::client::Client>>, CellImmutable>,
 }
 
 /// The daemon-assigned handle for `session_id`, read from the SessionNickname
@@ -271,6 +273,10 @@ fn read_roster(host: &ToolHost, uri: &str) -> ResourceContent {
                 "cwd": s.cwd,
                 "git_branch": s.git_branch,
                 "current_task": s.current_task,
+                // MAR-118: when the status was set, by the daemon's clock, and its age, so
+                // a status from hours ago doesn't read as fresh. Absent when unknown.
+                "current_task_at": s.current_task_at,
+                "current_task_age_s": marshal_entities::status_age_s(s, now_ms),
                 "session_name": s.session_name,
                 "activity": s.activity,
                 "activity_at": s.activity_at,
@@ -288,13 +294,18 @@ fn read_roster(host: &ToolHost, uri: &str) -> ResourceContent {
                 "last_tool": s.last_tool,
                 "last_tool_at": s.last_tool_at,
                 "last_seen_ms_ago": now_ms - s.last_activity_at.unwrap_or(s.connected_at),
-                // Would a message wake it? `waiting` is observed by the daemon; `channel`
-                // and `busy` are declared by the session, which can claim anything.
+                // Would a message wake it? `waiting` is observed by the daemon;
+                // `channel`, `unreachable` (its wait hook can't reach the daemon,
+                // MAR-114) and `busy` are declared by the session, which can claim
+                // anything.
                 "wake": marshal_entities::wake_state(s, &watchers, now_ms).as_str(),
+                "waiter_unreachable_since": s.waiter_unreachable_since,
                 // MUS-3: a role this session claims (`MARSHAL_IDENTITY`), which
                 // reaches it by name. Declared: any session can claim one.
                 "declared_role": s.identity.as_deref().filter(|i| *i != "none"),
                 "harness": s.harness,
+                // MAR-119: the shim that registered it, as it declared; "unknown" if none.
+                "shim": marshal_entities::shim_shown(s),
                 "rooms": rooms,
             })
         })
@@ -1097,7 +1108,7 @@ const REGISTER_RESEND_AFTER: Duration = Duration::from_secs(1);
 async fn wait_until_registered(host: &ToolHost) {
     let registered = || {
         let me = host.session.lock().unwrap().id.clone();
-        crate::registered_on_roster(&host.sessions_cell.get(), &me)
+        crate::registered_on_roster(&host.sessions_cell.get(), &host.clients_cell.get(), &me)
     };
     let resend = || {
         log::warn!(
@@ -1207,6 +1218,7 @@ mod tests {
             members_cell: Cell::new(vec![]).lock(),
             nicknames_cell: Cell::new(vec![]).lock(),
             wake_watchers_cell: Cell::new(vec![]).lock(),
+            clients_cell: Cell::new(vec![]).lock(),
         };
         for (query, expected) in [
             ("asSession=canonical", Some("agent/\"x\nopaque")),
@@ -1239,6 +1251,7 @@ mod tests {
             members_cell: Cell::new(vec![]).lock(),
             nicknames_cell: Cell::new(vec![]).lock(),
             wake_watchers_cell: Cell::new(vec![]).lock(),
+            clients_cell: Cell::new(vec![]).lock(),
         };
 
         let parsed = ParsedUri::parse("marshal://whoami").unwrap();
@@ -1327,6 +1340,7 @@ mod tests {
             members_cell: Cell::new(vec![]).lock(),
             nicknames_cell: Cell::new(vec![]).lock(),
             wake_watchers_cell: Cell::new(vec![]).lock(),
+            clients_cell: Cell::new(vec![]).lock(),
         }
     }
 
@@ -1411,6 +1425,10 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            current_task_at: None,
+            shim_version: None,
+            shim_commit: None,
+            waiter_unreachable_since: None,
             harness: None,
             identity: None,
         })

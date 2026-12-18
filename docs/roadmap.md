@@ -711,6 +711,30 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `.mcp.json` `env` doesn't reach the hooks, and has a checklist for a remote client that can't connect:
   `marshal-shim doctor`, the address in use, the daemon host's DHCP address, both ports and the host's
   firewall, the daemon's `[front]`/`[hook] refused` lines, and `allowed-senders`.
+- [ ] **MAR-114: A Claude waiter recovers from a wrong daemon address, and says when it can't.** From the a1
+  case (2026-12-17): trusty-ladybug's wait hook started while a1 still named the daemon's old address. A
+  waiter read the address once and retried it silently for as long as its session lived, holding the
+  session's lock, so every later Stop waiter gave up and the session couldn't be woken: wake `none`, two
+  messages unoffered. Reproduced in an isolated network namespace. Done when: a waiter reads the address
+  again after a failed poll; a new waiter that finds the lock held by one that can't reach its daemon asks
+  it to hand over (`waiter-<session>.failing` / `.yield` beside the lock) instead of exiting 0; a waiter out
+  of reach says so on stderr and, after three minutes (`MARSHAL_UNREACHABLE_NOTICE_SECS`), tells the session
+  once; the MCP shim declares `waiter_unreachable_since` and the roster shows wake `unreachable`, not
+  `none`; with tests of each (a unit test for the re-read, the binary for hand-over and notice,
+  `wake_state` for the roster) and the namespace repro passing: wrong address, corrected file, waiting
+  again without killing anything, and a held wait surviving a daemon restart.
+- [ ] **MAR-115: Hooks don't silently post to :6156 when the daemon address names another port.** From the
+  same investigation: the hook URL is `host:6156` whatever port the WebSocket address names, so a shim aimed
+  at a scratch daemon on another port posts its hooks to whatever listens on 6156, on Murph the live daemon
+  (it registered four stray sessions there). Taken up by jade-blenny's hooks-over-the-WebSocket-port work.
+  Done when: hooks go to the daemon address's own port, a non-default port never falls back to 6156, and a
+  test shows a shim aimed at another port never reaches 6156.
+- [ ] **MAR-116: Candidate: Plain mode registers hook sessions for anyone.** Observed 2026-12-17: the live hook
+  listener on `0.0.0.0:6156` accepted four session registrations from operator `codex`, with no token and any
+  host, cwd or operator, and they joined `everyone`. This is the plain-mode case the threat model names; the
+  answer is TLS and pairing (`--tls`), so it waits until that is scheduled (B5/B6). Done when: decided
+  with the operator, either Murph runs `--tls` with its machines paired, or plain mode's hook listener
+  refuses registrations from outside an allow list, with a test of each refusal.
 - [ ] **MAR-106: Later: The roster's liveness fields say what they measure.** From the 0xF triage (item 18;
   chipper-chipmunk finding 7): `last_activity_at`'s doc claimed periodic heartbeats, which don't exist, and a
   consumer measuring effort from `last_tool` or `pid` reads the shim. Done when: the docs on `Session.pid`,
@@ -725,3 +749,34 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   when it named a session or lasted a minute, and each refusal with its reason (front, myko or TLS), at info
   (an `Origin` refusal at warn) under the default filter; refusals limited per peer and kind; no line per
   message, so MAR-100's quiet holds; with tests of the accepted and refused paths against the built daemon.
+- [ ] **MAR-113: The refusal limiter's cap is a real one.** From lucid-stag's review of MAR-112: past
+  `REFUSAL_PEERS` (4096) keys, the limiter still inserted new keys, and every refusal paid an O(n) `retain` under
+  its mutex. Done when: the table never holds more than the cap; a refusal from an address past it shares one
+  line a minute per listener and kind, which says so, and its count is flushed like the others; `admit` never
+  scans; with a unit test at a small cap.
+- [ ] **MAR-118: A status's age on the roster: `current_task_at`, stamped by the daemon.** From the Marshal-vs-Muster
+  review (jade-blenny's candidate 1; Muster's MUS-113; rally issue 1.5, "Roster status goes stale silently"), Josh
+  approved 12-17. Done when: `Session.current_task_at` is set by the daemon's clock when `set_status` sets a status
+  and cleared with it, by a hand-written `SetSessionCurrentTask` under the generated setter's name and fields (so
+  shims and plugins sending it unchanged get the stamp); a registration keeps the stamp while the status is the
+  same, stamps a new one, and ignores a client's own; `marshal://roster` and `marshal-shim roster` show it and
+  `current_task_age_s`; with unit tests of the rule and daemon tests against a `CellServer`.
+- [ ] **MAR-119: Each roster row says which shim registered it.** From the same review (12-17: every live session
+  was on upstream 0.60.2's shim while the daemon was the fork's 0.61, and nothing showed it). Done when: the shim
+  records its `CARGO_PKG_VERSION` and, when its build set `MARSHAL_BUILD_COMMIT`, its commit on the session it
+  registers (`shim_version`, `shim_commit`); both rosters show `shim: {version, commit}`, each `unknown` when not
+  declared (an old shim, a hook-only session), never taken for current; a re-registration by an old shim clears
+  them; with tests.
+- [ ] **MAR-124: A retried send is never refused by the rate limit.** From chipper-chipmunk's delivery review
+  (candidate 9). `rate::take` ran before the idempotency lookup, so under configured allowances (MAR-88) a retry of
+  a send already stored could be refused, and the sender couldn't tell the first had landed. Done when: the lookup
+  runs first, so a retry is answered as the stored send and spends nothing; with a test at a 1/1 allowance that
+  fails on the old order.
+- [ ] **MAR-125: The shim's self-check sees a registration lost to a gone connection.** From the same review
+  (candidate 5, corrected: myko never tells a client its own connection's id, so the shim can't compare with it).
+  After a daemon restart every row replays with its old `client_id`, so a registration lost on reconnect looked
+  intact until the reap: 60 s locally, 20 min for a remote host (MAR-109). Done when: the shim watches the daemon's
+  live connections (`GetAllClients`, which the daemon doesn't persist) and counts its row registered only while its
+  binding is one of them, both in the 5 s self-check (which then registers again within ~10 s) and in the
+  hold-until-registered before a write; an unread list falls back to the old test; with an end-to-end test against
+  the real daemon and shim that fails on the old check.

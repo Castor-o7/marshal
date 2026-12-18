@@ -356,7 +356,7 @@ identity when you mean to reach the human through their most-active agent.
 | Resource | Contents |
 |---|---|
 | `marshal://whoami` | This session's `{ session_id, pid, cwd, operator, host }`. |
-| `marshal://roster` | Every live session: cwd, git branch, current task, last activity, room membership. |
+| `marshal://roster` | Every live session: cwd, git branch, current task and when it was set (`current_task_at`, `current_task_age_s`), last activity, the shim that registered it (`shim`: version and commit, `unknown` when it didn't say), room membership. |
 | `marshal://rooms` | Every room and its members. |
 | `marshal://messages` | Message history. Query params: `inbox`, `sent`, `unread`, `room`, `from`, `to_session`, `since`, `limit`. |
 
@@ -402,7 +402,7 @@ marshal-shim tell catapp "Please pause before the next migration."
 
 Recipients see `[from a terminal on <machine>; it can't receive replies]`. That names the machine, not the person: any process on your account can run this command, including a Claude session, so these messages carry no extra authority. A message from `all` or `tell` is never the operator's approval. It doesn't count as a direct OK for a daemon restart or anything else that needs one, because a session can send the same message.
 
-`marshal-shim roster` prints the roster as JSON for other programs. It only reads: it registers no session and doesn't appear on the roster. Each session has `recorded` facts, the daemon's record (whether the row is bound to a connection, whether it is holding a `/hook/wait`, and until when), and `declared` ones its own software reports, which any client can set to anything: machine, operator, `last_activity_at`, `activity`, `current_task` and the rest. `wake` says whether a message would wake the session, as on `marshal://roster`: `waiting` (a wait is held), `channel` or `busy` (as the session declares), or `none`. Any connected client can also write the `recorded` facts, by setting a `WakeWatcher` or rebinding another session's id, so they're the daemon's record, not proof. `bound_to_connection` can stay true after a connection drops, until the daemon reaps the row.
+`marshal-shim roster` prints the roster as JSON for other programs. It only reads: it registers no session and doesn't appear on the roster. Each session has `recorded` facts, the daemon's record (whether the row is bound to a connection, whether it is holding a `/hook/wait`, and until when), and `declared` ones its own software reports, which any client can set to anything: machine, operator, `last_activity_at`, `activity`, `current_task` and the rest. `wake` says whether a message would wake the session, as on `marshal://roster`: `waiting` (a wait is held), `channel`, `unreachable` or `busy` (as the session declares), or `none`. `unreachable` means the session's Claude wait hook can't reach the daemon, though its MCP connection can: nothing will wake it until that's fixed, and `waiter_unreachable_since` says since when (MAR-114). Any connected client can also write the `recorded` facts, by setting a `WakeWatcher` or rebinding another session's id, so they're the daemon's record, not proof. `bound_to_connection` can stay true after a connection drops, until the daemon reaps the row. Two more facts sit on each side (MAR-118, MAR-119). `recorded` has `current_task_at`, when the status was set by the daemon's clock (`set_status` stamps it, a registration keeps it while the status is unchanged, and a client's own value is ignored), and `current_task_age_s`. `declared` has `shim`, the `version` and `commit` the registering shim reported; each is `unknown` for a shim from before MAR-119, a build without `MARSHAL_BUILD_COMMIT`, or a session only the hooks registered, so an old shim never reads as current.
 
 ## Architecture
 
@@ -481,6 +481,19 @@ handshake came back. Then check, in order:
 5. **Who may send.** An `allowed-senders` file in the daemon's state directory refuses messages from any
    machine it doesn't name. The client connects and shows on the roster, but its sends are refused,
    saying its own machine isn't allowed.
+
+A Claude session whose wait hook can't reach the daemon shows `wake: "unreachable"` on the roster, and
+its waiter writes the cause to stderr. After three minutes out of reach
+(`MARSHAL_UNREACHABLE_NOTICE_SECS`), it tells the session once. The waiter reads the address again after
+each failed poll, so fixing `daemon-address` is enough: the session needn't restart. A new waiter for the
+session (the next Stop) takes over from one that can't reach the daemon, rather than leaving it the lock
+(MAR-114). The waiter keeps its diagnostics out of what the agent sees: Claude shows the agent a wait
+hook's stderr when it delivers mail, so they're printed only when it exits without delivering. The
+`unreachable` state comes from a marker beside the waiter's lock (`waiter-<session>.failing` in the config
+directory), which the next waiter to reach the daemon removes. So a waiter that dies while out of reach
+leaves the session `unreachable` until another one gets through, which is fair: nothing is waiting. Like
+the other per-session files there (`offered-`, `refused-`, `health-` and the rest), these markers aren't
+removed when a session ends.
 
 Under `--tls`, a client also needs to be paired: see above.
 

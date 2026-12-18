@@ -55,6 +55,10 @@ pub enum WakeState {
     Waiting,
     /// Declared: the session says it has a live channel. Not observed.
     Channel,
+    /// Declared: its Claude wait hook can't reach the daemon (MAR-114), so
+    /// nothing will wake it, though its MCP shim is connected. It'll see mail
+    /// only if someone types to it, and its hooks may not deliver that either.
+    Unreachable,
     /// Declared: it reports a turn in progress. Claude Code's wait hook starts
     /// again when the turn ends, so having no waiter now isn't a fault.
     Busy,
@@ -68,6 +72,7 @@ impl WakeState {
         match self {
             WakeState::Waiting => "waiting",
             WakeState::Channel => "channel",
+            WakeState::Unreachable => "unreachable",
             WakeState::Busy => "busy",
             WakeState::None => "none",
         }
@@ -83,6 +88,8 @@ pub fn wake_state(session: &Session, watchers: &[Arc<WakeWatcher>], now_ms: i64)
         WakeState::Waiting
     } else if session.client_id.is_some() && session.channels_enabled == Some(true) {
         WakeState::Channel
+    } else if session.waiter_unreachable_since.is_some() {
+        WakeState::Unreachable
     } else if session.activity.as_deref() == Some("busy") {
         WakeState::Busy
     } else {
@@ -118,6 +125,10 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            current_task_at: None,
+            shim_version: None,
+            shim_commit: None,
+            waiter_unreachable_since: None,
             harness: None,
             identity: None,
         }
@@ -183,6 +194,28 @@ mod tests {
         assert_eq!(wake_state(&s, &[], 0), WakeState::None);
         s.client_id = Some(ClientId(Arc::from("c")));
         assert_eq!(wake_state(&s, &[], 0), WakeState::Channel);
+    }
+
+    #[test]
+    fn a_session_whose_waiter_cant_reach_the_daemon_is_unreachable_not_none() {
+        // MAR-114: a1's session showed "none", which reads as "not waiting
+        // right now", when its waiter was polling an address that no longer
+        // reached the daemon.
+        let mut s = session("a");
+        s.client_id = Some(ClientId(Arc::from("c")));
+        s.activity = Some("idle".into());
+        assert_eq!(wake_state(&s, &[], 0), WakeState::None);
+        s.waiter_unreachable_since = Some(1);
+        assert_eq!(wake_state(&s, &[], 0), WakeState::Unreachable);
+        assert_eq!(WakeState::Unreachable.as_str(), "unreachable");
+        // Its hooks can't deliver during a turn either, so busy doesn't hide it.
+        s.activity = Some("busy".into());
+        assert_eq!(wake_state(&s, &[], 0), WakeState::Unreachable);
+        // A waiter that does reach the daemon (one that took over) wins.
+        assert_eq!(
+            wake_state(&s, &[watcher("a", 101)], 100),
+            WakeState::Waiting
+        );
     }
 
     #[test]

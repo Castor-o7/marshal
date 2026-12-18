@@ -57,6 +57,10 @@ fn view(
                     // The row is bound to a connection. It can outlast that
                     // connection until the daemon's sweep reaps it.
                     "bound_to_connection": s.client_id.is_some(),
+                    // MAR-118: when the status was set, stamped by the daemon's clock
+                    // (a client's own value is ignored), and its age.
+                    "current_task_at": s.current_task_at,
+                    "current_task_age_s": marshal_entities::status_age_s(s, now_ms),
                     "waiting": waiting_until.is_some(),
                     "waiting_until": waiting_until,
                 },
@@ -77,7 +81,11 @@ fn view(
                     "git_branch": s.git_branch,
                     "pid": s.pid,
                     "channels_enabled": s.channels_enabled,
+                    // MAR-114: since when its wait hook can't reach the daemon.
+                    "waiter_unreachable_since": s.waiter_unreachable_since,
                     "harness": s.harness,
+                    // MAR-119: the shim that registered it; "unknown" if it said none.
+                    "shim": marshal_entities::shim_shown(s),
                     // MUS-3: a claimed role, which reaches this session by name.
                     "role": s.identity.as_deref().filter(|i| *i != "none"),
                 },
@@ -161,6 +169,10 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            current_task_at: None,
+            shim_version: None,
+            shim_commit: None,
+            waiter_unreachable_since: None,
             agent_id: None,
             harness: None,
             identity: None,
@@ -183,6 +195,23 @@ mod tests {
         assert!(row["recorded"].get("activity_at").is_none());
         assert!(row["recorded"].get("current_task").is_none());
         assert!(row["recorded"].get("last_activity_at").is_none());
+        // MAR-119: a shim that declared no version reads as unknown, never as current.
+        assert_eq!(row["declared"]["shim"]["version"], "unknown");
+        assert_eq!(row["declared"]["shim"]["commit"], "unknown");
+    }
+
+    /// MAR-118: the status's stamp is the daemon's record, with its age beside it.
+    #[test]
+    fn a_status_s_stamp_and_age_are_recorded() {
+        let mut s = (*session()).clone();
+        s.current_task_at = Some(40_000);
+        s.shim_version = Some("0.61.0".into());
+        let v = view(&[Arc::new(s)], &[], &[], 100_500);
+        let row = &v["sessions"][0];
+        assert_eq!(row["recorded"]["current_task_at"], 40_000);
+        assert_eq!(row["recorded"]["current_task_age_s"], 60);
+        assert!(row["declared"].get("current_task_at").is_none());
+        assert_eq!(row["declared"]["shim"]["version"], "0.61.0");
     }
 
     #[test]
