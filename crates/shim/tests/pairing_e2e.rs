@@ -830,15 +830,22 @@ fn a_machine_that_reaches_only_the_websocket_port_registers_waits_and_is_woken()
         text(&out)
     );
 
-    // The startup line names `/hook/*`; no line about a request may.
+    // The startup line names `/hook/*`; no line about a request may, but for
+    // the one a session's first hook leaves (MAR-127). Through the front, it
+    // names the front's loopback address.
     let log = rig.log();
-    let per_request: Vec<&str> = log
+    let (new_session, per_request): (Vec<&str>, Vec<&str>) = log
         .lines()
         .filter(|l| l.contains("/hook/") && (l.contains("[front]") || l.contains("[hook]")))
-        .collect();
+        .partition(|l| l.contains("[hook] new session from "));
     assert!(
         per_request.is_empty(),
         "a hook request wrote a journal line: {per_request:?}"
+    );
+    assert_eq!(new_session.len(), 1, "{new_session:?}");
+    assert!(
+        new_session[0].contains("one-port-session: operator"),
+        "{new_session:?}"
     );
 }
 
