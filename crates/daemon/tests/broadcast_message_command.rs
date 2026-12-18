@@ -69,6 +69,7 @@ fn session(id: &str, client_id: Option<&str>) -> Session {
         shim_version: None,
         shim_commit: None,
         waiter_unreachable_since: None,
+        last_heard_at: None,
         harness: None,
         identity: None,
     }
@@ -432,4 +433,151 @@ fn a_broadcast_to_everyone_stays_ambient() {
     project_room_with_two(&ctx);
     broadcast_to(&ctx, "everyone", "for the record");
     assert_eq!(wait_poll(&ctx, "peer"), None, "everyone doesn't wake");
+}
+
+// MAR-134: room mail a member couldn't hear surfaces once, back to when it was
+// last heard, never more than a day back.
+
+const HOUR_MS: i64 = 60 * 60 * 1000;
+
+/// A `project:x` broadcast from `sender`, sent `age_ms` ago.
+fn broadcast_aged(ctx: &MykoServerContext, age_ms: i64, body: &str) -> marshal_entities::MessageId {
+    let id = marshal_entities::MessageId(Arc::from(Uuid::now_v7().to_string()));
+    let m = Message {
+        response_required: false,
+        id: id.clone(),
+        from_session_id: SessionId(Arc::from("sender")),
+        to_session_id: None,
+        to_room_id: Some(RoomId(Arc::from("project:x"))),
+        to_operator: None,
+        body: body.into(),
+        sent_at: chrono::Utc::now().timestamp_millis() - age_ms,
+        from_kind: None,
+        from_machine: None,
+    };
+    let event = MEvent::from_item(&m, MEventType::SET, &Uuid::new_v4().to_string());
+    ctx.apply_event_batch(vec![event])
+        .expect("apply Message SET");
+    id
+}
+
+/// `peer`, last heard `ago_ms` ago.
+fn peer_heard(ctx: &MykoServerContext, ago_ms: i64) {
+    set_session(
+        ctx,
+        &Session {
+            last_heard_at: Some(chrono::Utc::now().timestamp_millis() - ago_ms),
+            ..session("peer", Some("c-peer"))
+        },
+    );
+}
+
+fn last_heard_at(ctx: &MykoServerContext, sid: &str) -> Option<i64> {
+    ctx.registry
+        .get(Session::ENTITY_NAME_STATIC)?
+        .entries()
+        .materialize()
+        .get()
+        .into_iter()
+        .filter_map(|(_, it)| downcast_item::<Session>(&it))
+        .find(|s| s.id.0.as_ref() == sid)?
+        .last_heard_at
+}
+
+#[test]
+fn a_member_deaf_for_three_hours_gets_a_two_hour_old_broadcast_once() {
+    let ctx = setup();
+    project_room_with_two(&ctx);
+    peer_heard(&ctx, 3 * HOUR_MS);
+    let id = broadcast_aged(&ctx, 2 * HOUR_MS, "sent while you were deaf");
+    let body = wait_poll(&ctx, "peer").expect("the missed broadcast surfaces");
+    assert!(body.contains(id.0.as_ref()), "{body}");
+    assert_eq!(wait_poll(&ctx, "peer"), None, "it surfaces once");
+}
+
+#[test]
+fn a_member_that_has_been_hearing_does_not_get_a_two_hour_old_broadcast() {
+    let ctx = setup();
+    project_room_with_two(&ctx);
+    peer_heard(&ctx, 60_000);
+    broadcast_aged(&ctx, 2 * HOUR_MS, "it heard this hour; this is stale");
+    assert_eq!(wait_poll(&ctx, "peer"), None);
+}
+
+#[test]
+fn room_mail_older_than_a_day_never_surfaces() {
+    let ctx = setup();
+    project_room_with_two(&ctx);
+    peer_heard(&ctx, 30 * HOUR_MS);
+    let old = broadcast_aged(&ctx, 25 * HOUR_MS, "older than a day");
+    let recent = broadcast_aged(&ctx, 23 * HOUR_MS, "within the day");
+    let body = wait_poll(&ctx, "peer").expect("the day's mail surfaces");
+    assert!(body.contains(recent.0.as_ref()), "{body}");
+    assert!(!body.contains(old.0.as_ref()), "{body}");
+}
+
+#[test]
+fn a_session_never_heard_gets_the_plain_hour() {
+    let ctx = setup();
+    project_room_with_two(&ctx);
+    assert_eq!(last_heard_at(&ctx, "peer"), None);
+    let stale = broadcast_aged(&ctx, 2 * HOUR_MS, "before the hour");
+    let fresh = broadcast_aged(&ctx, HOUR_MS / 2, "within the hour");
+    let body = wait_poll(&ctx, "peer").expect("the hour's mail surfaces");
+    assert!(body.contains(fresh.0.as_ref()), "{body}");
+    assert!(!body.contains(stale.0.as_ref()), "{body}");
+}
+
+#[test]
+fn mail_offered_and_never_confirmed_is_not_reached_by_the_wider_window() {
+    // MAR-82: an offer stands 6 h, then the message is offered again only if
+    // the window still holds it. The wider window must not: offering mail
+    // stamps last_heard_at with the read's time, after the message was sent.
+    let ctx = setup();
+    project_room_with_two(&ctx);
+    peer_heard(&ctx, 3 * HOUR_MS);
+    let id = broadcast_aged(&ctx, 2 * HOUR_MS, "offered, never confirmed");
+    let before = chrono::Utc::now().timestamp_millis();
+    let offered = daemon::hooks::poll_wait(&cmd_ctx(&ctx, None), "peer")
+        .expect("the missed broadcast is offered");
+    assert!(offered.body.contains(id.0.as_ref()));
+    // No ack: the agent never confirmed it.
+    let heard = last_heard_at(&ctx, "peer").expect("offering stamps last_heard_at");
+    assert!(heard >= before, "stamped {heard}, read at {before}");
+    let sent = before - 2 * HOUR_MS;
+    // Long after the offer and the lease lapsed, the session still deaf since.
+    let later = heard + 7 * HOUR_MS;
+    assert!(
+        marshal_entities::room_mail_since(later, Some(heard)) > sent,
+        "the window reaches the offered message again"
+    );
+}
+
+#[test]
+fn a_whole_row_registration_keeps_last_heard_at() {
+    let ctx = setup();
+    project_room_with_two(&ctx);
+    peer_heard(&ctx, HOUR_MS);
+    let kept = last_heard_at(&ctx, "peer");
+    marshal_entities::update_registered_session(
+        &cmd_ctx(&ctx, None),
+        &SessionId(Arc::from("peer")),
+        |_| session("peer", Some("c-peer")),
+    )
+    .expect("register");
+    assert_eq!(last_heard_at(&ctx, "peer"), kept);
+}
+
+#[test]
+fn offering_mail_stamps_last_heard_at_even_within_the_minute() {
+    // The once-a-minute throttle is for reads that offer nothing; an offer
+    // always stamps, or a waiter's lapsed offer could fall inside the window.
+    let ctx = setup();
+    project_room_with_two(&ctx);
+    peer_heard(&ctx, 30_000);
+    let before = chrono::Utc::now().timestamp_millis();
+    broadcast_aged(&ctx, 0, "just now");
+    let offered = daemon::hooks::poll_wait(&cmd_ctx(&ctx, None), "peer");
+    assert!(offered.is_some());
+    assert!(last_heard_at(&ctx, "peer").is_some_and(|h| h >= before));
 }

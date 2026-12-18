@@ -59,7 +59,7 @@ use futures_util::{SinkExt, StreamExt};
 use hyphae::Gettable;
 use marshal_entities::{
     GetAllMessageReads, GetAllMessages, GetAllRoomMembers, GetAllSessions, Message, MessageRead,
-    ROOM_MAIL_WINDOW_MS, RoomMember, Session, SessionId,
+    ROOM_MAIL_CATCH_UP_MS, RoomMember, Session, SessionId,
 };
 use myko::client::MykoClient;
 use serde::{Deserialize, Serialize};
@@ -2483,8 +2483,11 @@ fn strip_marshal_thread_name_prefix<'a>(name: &'a str, nickname: &str) -> &'a st
 }
 
 /// Hook-owned sessions on this host with unread mail: direct, or since MAR-108
-/// a room broadcast of the last [`ROOM_MAIL_WINDOW_MS`] to a room they had
-/// joined by then, not their own, and not to `everyone`, which stays ambient. The same mail the daemon's hooks show them.
+/// a room broadcast to a room they had joined by then, not their own, and not to
+/// `everyone`, which stays ambient, sent within their
+/// [`marshal_entities::room_mail_since`] (MAR-134: the last
+/// [`marshal_entities::ROOM_MAIL_WINDOW_MS`], or back to when they were last heard). The same
+/// mail the daemon's hooks show them; the daemon stamps `last_heard_at`.
 /// Hook-owned Codex sessions have no WS `client_id`; Claude shims do. The app-server itself is the final
 /// authority: a plain Codex thread is not present there and the wake request
 /// simply fails while its durable inbox remains untouched.
@@ -2496,7 +2499,7 @@ fn unread_local_codex_sessions(
     local_host: &str,
     now_ms: i64,
 ) -> HashSet<SessionId> {
-    let local_hook_sessions: HashSet<SessionId> = sessions
+    let local_hook_sessions: HashMap<SessionId, Option<i64>> = sessions
         .iter()
         .filter(|session| {
             session.client_id.is_none()
@@ -2505,7 +2508,7 @@ fn unread_local_codex_sessions(
                     .as_ref()
                     .is_some_and(|host| host.name == local_host)
         })
-        .map(|session| session.id.clone())
+        .map(|session| (session.id.clone(), session.last_heard_at))
         .collect();
     let read_pairs: HashSet<(&str, &str)> = reads
         .iter()
@@ -2513,7 +2516,7 @@ fn unread_local_codex_sessions(
         .collect();
 
     let unread = |message: &Message, recipient: &SessionId| {
-        local_hook_sessions.contains(recipient)
+        local_hook_sessions.contains_key(recipient)
             && !read_pairs.contains(&(message.id.0.as_ref(), recipient.0.as_ref()))
     };
     let mut wake = HashSet::new();
@@ -2524,12 +2527,15 @@ fn unread_local_codex_sessions(
             }
         } else if let Some(room) = message.to_room_id.as_ref()
             && marshal_entities::room_wakes(room)
-            && message.sent_at >= now_ms - ROOM_MAIL_WINDOW_MS
+            && message.sent_at >= now_ms - ROOM_MAIL_CATCH_UP_MS
         {
             for member in members.iter().filter(|m| {
                 &m.room_id == room
                     && m.joined_at <= message.sent_at
                     && m.session_id != message.from_session_id
+                    && local_hook_sessions.get(&m.session_id).is_some_and(|heard| {
+                        message.sent_at >= marshal_entities::room_mail_since(now_ms, *heard)
+                    })
             }) {
                 if unread(message, &member.session_id) {
                     wake.insert(member.session_id.clone());
@@ -2748,7 +2754,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marshal_entities::{HostInfo, MessageId, MessageReadId};
+    use marshal_entities::{HostInfo, MessageId, MessageReadId, ROOM_MAIL_WINDOW_MS};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::{accept_async, connect_async};
 
@@ -3017,6 +3023,7 @@ mod tests {
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
+            last_heard_at: None,
             harness: None,
             identity: None,
         })
@@ -3415,6 +3422,57 @@ mod tests {
         )];
         assert!(
             unread_local_codex_sessions(&sessions, &stale, &[], &members, "host-a", now).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_member_deaf_since_before_a_broadcast_is_woken_by_it_after_the_hour() {
+        // MAR-134: the same window the daemon's hooks use.
+        let now = 100 * ROOM_MAIL_WINDOW_MS;
+        let heard = |id: &str, at: Option<i64>| {
+            let mut s = (*session(id, "host-a", true)).clone();
+            s.last_heard_at = at;
+            Arc::new(s)
+        };
+        let sessions = vec![
+            heard("deaf", Some(now - 3 * ROOM_MAIL_WINDOW_MS)),
+            heard("hearing", Some(now - 60_000)),
+            heard("never", None),
+            session("sender", "host-a", true),
+        ];
+        let members = vec![
+            member("deaf", 0),
+            member("hearing", 0),
+            member("never", 0),
+            member("sender", 0),
+        ];
+        let two_hours_old = vec![room_message(
+            "m-missed",
+            "project:x",
+            "sender",
+            now - 2 * ROOM_MAIL_WINDOW_MS,
+        )];
+        assert_eq!(
+            unread_local_codex_sessions(&sessions, &two_hours_old, &[], &members, "host-a", now),
+            HashSet::from([SessionId(Arc::from("deaf"))])
+        );
+        let older_than_a_day = vec![room_message(
+            "m-ancient",
+            "project:x",
+            "sender",
+            now - 25 * ROOM_MAIL_WINDOW_MS,
+        )];
+        let long_deaf = vec![heard("deaf", Some(now - 30 * ROOM_MAIL_WINDOW_MS))];
+        assert!(
+            unread_local_codex_sessions(
+                &long_deaf,
+                &older_than_a_day,
+                &[],
+                &members,
+                "host-a",
+                now
+            )
+            .is_empty()
         );
     }
 

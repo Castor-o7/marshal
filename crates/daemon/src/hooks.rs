@@ -698,6 +698,7 @@ fn register_hook_session_unchecked(
                     shim_version: None,
                     shim_commit: None,
                     waiter_unreachable_since: None,
+                    last_heard_at: None,
                     harness,
                     identity,
                 }
@@ -920,6 +921,7 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
         shim_version: None,
         shim_commit: None,
         waiter_unreachable_since: None,
+        last_heard_at: None,
         harness: None,
         identity: None,
     };
@@ -970,14 +972,16 @@ fn handle_offers(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome {
 
 pub use marshal_entities::ROOM_MAIL_WINDOW_MS;
 
-/// `direct` (the unread direct mail) with `sid`'s unread room broadcasts of the
-/// last [`ROOM_MAIL_WINDOW_MS`] added (MAR-108), newest first, at most 20,
+/// `direct` (the unread direct mail) with `sid`'s unread room broadcasts sent
+/// since `since` added (MAR-108; [`marshal_entities::room_mail_since`] since
+/// MAR-134), newest first, at most 20,
 /// except `everyone`'s, which stay ambient ([`marshal_entities::room_wakes`]). A
 /// broadcast `sid` sent itself is addressed to its own room too, and nobody
 /// reads it, so it's acked here, silently, and never shown.
 fn with_room_mail(
     cmd_ctx: &CommandContext,
     sid: &SessionId,
+    since: i64,
     mut direct: Vec<MessageView>,
 ) -> Vec<MessageView> {
     let read = ReadMessages {
@@ -987,7 +991,7 @@ fn with_room_mail(
         inbox: true,
         sent: false,
         unread: true,
-        since: Some(chrono::Utc::now().timestamp_millis() - ROOM_MAIL_WINDOW_MS),
+        since: Some(since),
         limit: Some(20),
         as_session: Some(sid.clone()),
     };
@@ -1027,11 +1031,52 @@ fn with_room_mail(
     direct
 }
 
+/// How often a hook that offers nothing stamps `last_heard_at` (MAR-134): a
+/// held wait polls every 500 ms, and a minute's lag only widens a catch-up
+/// window by a minute in which the session's hooks did run.
+const HEARD_STAMP_EVERY_MS: i64 = 60_000;
+
+/// `sid`'s `last_heard_at` (MAR-134).
+fn last_heard(cmd_ctx: &CommandContext, sid: &SessionId) -> Option<i64> {
+    cmd_ctx
+        .exec_query(GetAllSessions {})
+        .ok()?
+        .iter()
+        .find(|s| &s.id == sid)
+        .and_then(|s| s.last_heard_at)
+}
+
+/// Record that `sid`'s mail was read at `read_at` (MAR-134). Always when mail
+/// was offered, so nothing offered is ever older than the stamp; otherwise at
+/// most every [`HEARD_STAMP_EVERY_MS`].
+fn note_heard(
+    cmd_ctx: &CommandContext,
+    sid: &SessionId,
+    read_at: i64,
+    prior: Option<i64>,
+    offered: bool,
+) {
+    if !offered && prior.is_some_and(|p| read_at - p < HEARD_STAMP_EVERY_MS) {
+        return;
+    }
+    if let Err(e) = marshal_entities::stamp_last_heard(cmd_ctx, sid, read_at) {
+        log::warn!(
+            "[hook] {}: stamping last_heard_at failed: {e:?}",
+            sid.0.as_ref()
+        );
+    }
+}
+
 /// Fetch unread messages addressed to `sid`, format them framed as
 /// untrusted context, ack them, and return the text. Empty string when
 /// there's nothing — curl then prints nothing and no context is added.
 fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId>) {
     let sid_typed = SessionId(Arc::from(sid));
+    // MAR-134: when this session was last heard, read before this read is
+    // stamped, sets how far back its room mail reaches.
+    let read_at = chrono::Utc::now().timestamp_millis();
+    let heard = last_heard(cmd_ctx, &sid_typed);
+    let room_since = marshal_entities::room_mail_since(read_at, heard);
     // Direct mail, and since MAR-108 room broadcasts too: a broadcast wakes a
     // parked session and reaches a busy one at its next hook, as a DM does
     // (see [`with_room_mail`] for the window and the sender's own).
@@ -1059,8 +1104,10 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
         Ok(r) => r,
         Err(_) => return (String::new(), Vec::new()),
     };
-    let messages = with_room_mail(cmd_ctx, &sid_typed, result.messages);
+    let messages = with_room_mail(cmd_ctx, &sid_typed, room_since, result.messages);
     if messages.is_empty() {
+        drop(leases);
+        note_heard(cmd_ctx, &sid_typed, read_at, heard, false);
         return (String::new(), Vec::new());
     }
 
@@ -1173,6 +1220,13 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
     let taken = leases.take(&sid_typed, &selected_ids, now, lease_duration());
     debug_assert_eq!(taken.ids.len(), selected_ids.len());
     drop(leases);
+    note_heard(
+        cmd_ctx,
+        &sid_typed,
+        read_at,
+        heard,
+        !selected_ids.is_empty(),
+    );
     if taken.reoffered > 0 {
         log::info!(
             "[hook] {}: reoffered {} unacknowledged messages",

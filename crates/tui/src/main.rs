@@ -1079,6 +1079,7 @@ mod tests {
                 shim_version: None,
                 shim_commit: None,
                 waiter_unreachable_since: None,
+                last_heard_at: None,
                 agent_id: None,
                 session_name: None,
                 activity: None,

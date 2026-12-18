@@ -270,6 +270,31 @@ impl CommandHandler for ReadMessages {
 /// mail has no window. The daemon's hooks and the Codex bridge both use it.
 pub const ROOM_MAIL_WINDOW_MS: i64 = 60 * 60 * 1000;
 
+/// How far back a member that was deaf can catch up on room mail it missed
+/// (MAR-134). Past this, room mail only shows on an explicit read.
+pub const ROOM_MAIL_CATCH_UP_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// From when (unix ms, inclusive) unread room mail surfaces at a session's
+/// hooks and wakes it (MAR-134): the last [`ROOM_MAIL_WINDOW_MS`], or, for a
+/// session last heard before that, back to when it was last heard, so mail
+/// sent while it was deaf surfaces once. Never further back than
+/// [`ROOM_MAIL_CATCH_UP_MS`]. A session with no `last_heard_at` gets the plain
+/// window.
+///
+/// Nothing this reaches back to was offered to the session before: the daemon
+/// stamps `last_heard_at` with the time it read the mail it offers, and every
+/// message it offered was sent no later than that. (Only one sent in that very
+/// millisecond could show twice, which the inbox's at-least-once allows.)
+/// Within the plain window, MAR-82's standing offers and the leases hold mail
+/// back as before.
+pub fn room_mail_since(now_ms: i64, last_heard_at: Option<i64>) -> i64 {
+    let window = now_ms - ROOM_MAIL_WINDOW_MS;
+    match last_heard_at {
+        Some(heard) => heard.min(window).max(now_ms - ROOM_MAIL_CATCH_UP_MS),
+        None => window,
+    }
+}
+
 /// The room every session is in. A broadcast there stays ambient: it neither
 /// wakes a member nor shows at its hooks (MAR-108, decided by the watchman).
 /// Josh runs sessions outside any rally on the same daemon, and waking all of
@@ -300,4 +325,37 @@ fn is_addressed_to_me(
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod room_mail_since_tests {
+    use super::*;
+
+    const H: i64 = 60 * 60 * 1000;
+
+    #[test]
+    fn the_window_reaches_back_to_when_a_session_was_last_heard_up_to_a_day() {
+        let now = 100 * H;
+        assert_eq!(room_mail_since(now, None), now - H, "never heard: the hour");
+        assert_eq!(
+            room_mail_since(now, Some(now - 60_000)),
+            now - H,
+            "heard lately"
+        );
+        assert_eq!(
+            room_mail_since(now, Some(now - 3 * H)),
+            now - 3 * H,
+            "deaf 3 h"
+        );
+        assert_eq!(
+            room_mail_since(now, Some(now - 30 * H)),
+            now - 24 * H,
+            "a day at most"
+        );
+        assert_eq!(
+            room_mail_since(now, Some(now + H)),
+            now - H,
+            "a stamp ahead of now"
+        );
+    }
 }
