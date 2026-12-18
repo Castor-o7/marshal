@@ -502,10 +502,40 @@ async fn send_message(host: &ToolHost, args: &Value) -> Result<ToolOutcome, Tool
 static INBOX_DELIVERY_EXPLAINED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-const INBOX_DELIVERY_NOTE: &str = "No live channel to this recipient, so the message waits in \
-     its inbox: it shows at the recipient's next tool call or prompt. An idle recipient is \
-     woken only when `wake` is `expected`; a busy one in a long command sees it when that \
-     command returns. Said once per session.";
+const INBOX_DELIVERY_NOTE: &str = "`live_push: unavailable` is normal: most sessions run without \
+     the channels flag, so the message waits in the recipient's inbox. `reaches` says how it gets \
+     there: `waiter` (idle, and its waiter starts a turn with it), `next_hook` (busy: it shows at \
+     the recipient's next tool call or prompt) or `unknown`. Said once per session.";
+
+/// How recently a recipient's hooks must have read its mail for a send to say
+/// it `reaches` it at the next hook (MAR-149).
+const NEXT_HOOK_WITHIN_MS: i64 = 10 * 60 * 1000;
+
+/// What the sender should do when nothing will bring the message to the
+/// recipient on its own (MAR-149; a1's 13 hours on 12-16).
+const UNKNOWN_NEXT_STEP: &str = "Nothing has read this recipient's mail in the last 10 \
+     minutes and no waiter holds for it, so it may not see this until someone prompts it (its \
+     hooks may not be installed, or it may be stuck). Don't resend: if it matters, tell your \
+     operator.";
+
+/// How a stored message gets to its recipient, as far as the send can tell
+/// (MAR-149): pushed live, handed over by the waiter of an idle session, read
+/// at the next hook of a busy one, or not known.
+fn reaches(result: &SendMessageResult) -> &'static str {
+    use marshal_entities::{LivePushStatus, WakeStatus};
+    if result.effective_live_push() == LivePushStatus::Delivered {
+        "live"
+    } else if result.effective_wake() == WakeStatus::Expected {
+        "waiter"
+    } else if result
+        .recipient_heard_at
+        .is_some_and(|heard| result.sent_at - heard <= NEXT_HOOK_WITHIN_MS)
+    {
+        "next_hook"
+    } else {
+        "unknown"
+    }
+}
 
 /// The first send that finds no live channel says what that means, so a
 /// sender isn't left guessing when a reply is slow (MAR-47, from muster's
@@ -539,26 +569,36 @@ fn retry_hint(error: String, key: &str) -> String {
 }
 
 fn send_message_output(result: &SendMessageResult) -> Value {
-    // A successful command means the Message SET is durable. Keep the old
-    // `delivery` / `delivered_live` fields for compatibility, but make their
-    // narrow meaning explicit with `live_push`: they cover only the synchronous
-    // NotifyChannel path. A Codex bridge may start a turn after this command
-    // returns, so `wake=unobserved` is an observation boundary, not a failure.
+    // A successful command means the Message SET is durable, and nothing more:
+    // no one has seen it yet. `live_push` covers only the synchronous channel
+    // push, and `wake` only whether a waiter holds. `reaches` names the path
+    // that will bring it (MAR-149). There's no `delivered` here: it said
+    // `true` for mail nobody had seen. Whether it has been seen is the
+    // sender's view: `marshal://messages?sent=true`, `offered` then `read`.
     let live_push = result.effective_live_push();
     let wake = result.effective_wake();
-    json!({
+    let reaches = reaches(result);
+    let mut out = json!({
         "message_id": result.message_id.0.as_ref(),
         "to_session_id": result.to_session_id.0.as_ref(),
         "sent_at": result.sent_at,
         "persisted": true,
+        "reaches": reaches,
         "live_push": live_push,
         "wake": wake,
-        // Compatibility fields. `delivery=live` and `delivered_live=true`
-        // mean only that the live-channel push landed.
-        "delivered": true,
-        "delivery": if result.delivered_live { "live" } else { "inbox" },
+        // Compatibility: `true` exactly when the live push landed.
         "delivered_live": result.delivered_live,
-    })
+    });
+    match reaches {
+        "next_hook" => {
+            if let Some(heard) = result.recipient_heard_at {
+                out["recipient_heard_secs_ago"] = json!((result.sent_at - heard).max(0) / 1000);
+            }
+        }
+        "unknown" => out["next_step"] = json!(UNKNOWN_NEXT_STEP),
+        _ => {}
+    }
+    out
 }
 
 async fn broadcast(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolError> {
@@ -613,7 +653,15 @@ fn broadcast_message_output(result: &BroadcastMessageResult) -> Value {
         "to_room_name": result.to_room_name,
         "sent_at": result.sent_at,
         "total": result.total,
-        "delivered_count": result.delivered.len(),
+        // Everyone on the room's roster when it was sent, not who has seen
+        // it (MAR-149): the entity's `delivered` list is that roster.
+        "members": result.delivered.len(),
+        "reaches": if marshal_entities::room_wakes(&result.to_room_id) {
+            "members, as a direct message: a waiting member's waiter starts a turn, a busy one \
+             reads it at its next hook"
+        } else {
+            "nobody on its own: `everyone` is ambient, read only by those who look at the room"
+        },
         "failed_count": result.failed.len(),
         "failed": failed,
         "failed_omitted": failed_omitted,
@@ -728,7 +776,7 @@ pub fn tools_def(is_codex: bool) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "send_message".into(),
-            description: "Direct messages interrupt one recipient and consume transcript context. Coordinate shared-resource access, dependencies, and interference within assigned scope. Send updates only when the recipient is waiting on the fact or must change their next action. Set response_required=true only for an unresolved question or agreement needing an answer. Keep that requirement out of the body. Answers and confirmations normally require no response. Stop once answered or agreed; reopen for changed conditions or conflicts. Batch necessary details. Address by nickname, session id/prefix, or operator email. `persisted` confirms storage; `live_push` covers synchronous delivery; `wake` may remain `unobserved` because wake happens asynchronously.".into(),
+            description: "Direct messages interrupt one recipient and consume transcript context. Coordinate shared-resource access, dependencies, and interference within assigned scope. Send updates only when the recipient is waiting on the fact or must change their next action. Set response_required=true only for an unresolved question or agreement needing an answer. Keep that requirement out of the body. Answers and confirmations normally require no response. Stop once answered or agreed; reopen for changed conditions or conflicts. Batch necessary details. Address by nickname, session id/prefix, or operator email. `persisted` confirms storage, not that anyone has seen it. `reaches` says how it gets there: `live`, `waiter` (an idle recipient's waiter starts a turn), `next_hook` (a busy one reads it at its next tool call or prompt) or `unknown` (follow `next_step`). `live_push: unavailable` is normal without the channels flag. Whether it was seen: marshal://messages?sent=true, `offered` then `read`.".into(),
             input_schema: write_schema(is_codex,
                 json!({
                     "to":   { "type": "string", "description": "Nickname, session id/prefix, or operator email from the roster." },
@@ -1527,6 +1575,7 @@ mod tests {
             live_push,
             wake,
             delivered_live,
+            recipient_heard_at: None,
         }
     }
 
@@ -1542,7 +1591,7 @@ mod tests {
         let first = send(LivePushStatus::Unavailable);
         let note = first["note"].as_str().expect("the first one explains");
         assert!(note.contains("next tool call"), "{note}");
-        assert!(note.contains("`expected`"), "{note}");
+        assert!(note.contains("is normal"), "{note}");
         assert!(
             send(LivePushStatus::Unavailable).get("note").is_none(),
             "only once"
@@ -1562,6 +1611,75 @@ mod tests {
         assert_eq!(output["wake"], "unobserved");
         assert_eq!(output["delivered_live"], false);
         assert!(output.get("note").is_none());
+    }
+
+    /// MAR-149: a send says which path brings the message, never that it was
+    /// delivered, and says what to do when no path is known.
+    #[test]
+    fn a_send_says_how_the_message_reaches_its_recipient() {
+        let with_heard = |live, wake, heard: Option<i64>| {
+            let mut r = result(live, wake, live == LivePushStatus::Delivered);
+            r.sent_at = 1_000_000_000;
+            r.recipient_heard_at = heard.map(|ago| r.sent_at - ago);
+            send_message_output(&r)
+        };
+        let live = with_heard(LivePushStatus::Delivered, WakeStatus::NotNeeded, None);
+        assert_eq!(live["reaches"], "live");
+        let waiter = with_heard(
+            LivePushStatus::Unavailable,
+            WakeStatus::Expected,
+            Some(3_600_000),
+        );
+        assert_eq!(waiter["reaches"], "waiter");
+        let busy = with_heard(
+            LivePushStatus::Unavailable,
+            WakeStatus::Unobserved,
+            Some(42_000),
+        );
+        assert_eq!(busy["reaches"], "next_hook");
+        assert_eq!(busy["recipient_heard_secs_ago"], 42);
+        assert!(busy.get("next_step").is_none());
+        for quiet in [None, Some(NEXT_HOOK_WITHIN_MS + 1)] {
+            let out = with_heard(LivePushStatus::Unavailable, WakeStatus::Unobserved, quiet);
+            assert_eq!(out["reaches"], "unknown", "{quiet:?}");
+            let step = out["next_step"].as_str().expect("says what to do");
+            assert!(
+                step.contains("tell your") && step.contains("Don't resend"),
+                "{step}"
+            );
+        }
+        for out in [live, waiter, busy] {
+            assert!(
+                out.get("delivered").is_none() && out.get("delivery").is_none(),
+                "{out}"
+            );
+            assert!(out.get("seen").is_none(), "{out}");
+        }
+    }
+
+    /// MAR-149: a result from a daemon before it, with no heard time, still
+    /// parses, and a result with one parses on a shim that doesn't know it.
+    #[test]
+    fn a_send_result_parses_across_versions() {
+        let old = json!({"messageId": "m", "toSessionId": "s", "sentAt": 1, "livePush": "unavailable", "wake": "unobserved", "deliveredLive": false});
+        let parsed: SendMessageResult = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.recipient_heard_at, None);
+        let new = serde_json::to_value(SendMessageResult {
+            recipient_heard_at: Some(7),
+            ..parsed
+        })
+        .unwrap();
+        assert_eq!(new["recipientHeardAt"], 7);
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)]
+        struct BeforeMar149 {
+            message_id: String,
+            to_session_id: String,
+            sent_at: i64,
+            delivered_live: bool,
+        }
+        serde_json::from_value::<BeforeMar149>(new).expect("an older shim ignores the new field");
     }
 
     #[test]
@@ -1605,7 +1723,9 @@ mod tests {
             mentioned,
         });
 
-        assert_eq!(output["delivered_count"], 15);
+        assert_eq!(output["members"], 15);
+        assert!(output.get("delivered_count").is_none());
+        assert!(output["reaches"].as_str().unwrap().contains("ambient"));
         assert_eq!(output["failed_count"], 15);
         assert_eq!(output["failed"].as_array().unwrap().len(), 10);
         assert_eq!(output["failed_omitted"], 5);

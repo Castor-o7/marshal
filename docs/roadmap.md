@@ -992,6 +992,18 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   finding 7): `pid` is the shim's, a leaf, so a consumer measuring the agent's effort read the wrong process. Done when:
   the shim declares its parent's pid as `agent_pid` when it registers; both rosters show it, "unknown" for a shim from
   before this or a hook-only session; a setter leaves it alone; an old shim's re-registration clears it.
+- [ ] **MAR-149: An honest delivery state.** From rugged-gull's 0xF findings M5–M7 (B6 in the reconciled
+  triage plan). Done when:
+  - a send says `reaches`: `live`, `waiter`, `next_hook` (the recipient's hooks read mail within 10 min) or
+    `unknown`, with a `next_step` (don't resend, tell your operator). `delivered` and `delivery` are gone from
+    the send tool's output, and no consumer parsed them;
+  - the daemon's `recipientHeardAt` is additive, so mixed versions parse;
+  - the sender's view gives `offered` beside `read`;
+  - a broadcast counts `members`;
+  - M7's label is written up as Claude Code's (`docs/two-phase-delivery.md`).
+
+  Tested: `delivery_state` (heard and never heard; offered, then read) and the shim's output tests (each
+  `reaches` case, both version directions, `members`).
 - [ ] **MAR-153: `project` and `git_branch` follow the agent's live cwd; a session leaves its old project room.** From
   the 0xF triage (D18; chipper-chipmunk finding 8): `project` and the `project:` rooms came from the launch directory and
   `git_branch` was found once, so a session started in `~` read `project: joshd` and no branch while working in a
