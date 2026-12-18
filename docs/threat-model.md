@@ -209,7 +209,11 @@ Honest, and each with where it closes.
   `SessionBinding` refuses every raw Session SET and DEL outright, the holder's own included
   (MAR-147), with a journal line naming the command to use, and refuses the deletes for a session
   the principal doesn't hold (MAR-141). A refused raw event gets no reply from myko, so the client
-  doesn't see it; the journal is where it shows.
+  doesn't see it; the journal is where it shows. Every refused write to a session the principal
+  doesn't hold (a setter, a leave or delete, `asSession`, a register of another's id, or a
+  `Message`, `MessageRead`, `RoomMember` or `WakeWatcher` naming it) is a journal line saying who
+  tried, what and on which session, without naming the holder: one per principal a minute, the next
+  counting those left out (MAR-155).
 - **Run, and not yet run, outside loopback tests.** Run on scratch (12-18): pairing, hooks through
   the front, wakes, a daemon restart and a revoke between two network namespaces joined by a veth
   pair. That covers a paired machine over a real non-loopback link, an IPv6-only link (the
