@@ -1032,3 +1032,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   the repository's room when it moved into one. Done when: the shim names the project from `git rev-parse
   --git-common-dir` (local, the same for a fork): a checkout or any of its linked worktrees reads as the repository,
   a submodule as itself, a bare repository without its `.git`; tested on a real linked worktree from a subdirectory.
+- [ ] **MAR-159: A separate clone reads as its remote's repository name, not its folder's.** The limit recorded on
+  MAR-156: a separate clone (not a linked worktree) in a team-named folder has its own common git dir, named for that
+  folder, so the cockpit showed `ygg-soaring-oasis` as a project. Done when: where a remote names the repository (the
+  branch's upstream remote, else the one remote, else `origin`, read from local config only, no network), its last
+  path part without `.git` is the project; with no such remote the folder's name stays; a fork reads as its own
+  repository's name (the upstream's, unless the fork was renamed); tested on a real clone in a team-named folder,
+  with an upstream remote, a fork and a renamed fork, and on the URL forms git takes.

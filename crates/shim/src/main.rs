@@ -1767,19 +1767,91 @@ fn repo_toplevel(cwd: &str) -> Option<String> {
 /// worktree of it (MAR-156). A worktree folder named for a story (`mar-153`,
 /// `rally-chipper-x`) used to read as a project of its own, with a room of its
 /// own, apart from the repository's. Found from `git rev-parse --git-common-dir`,
-/// which every worktree of a repository shares; local, so the same for a fork.
-/// `None` outside a repository.
+/// which every worktree of a repository shares. `None` outside a repository.
+///
+/// MAR-159: a separate clone (not a linked worktree) in a folder named for a
+/// team (`ygg-soaring-oasis`) has its own common dir, named for that folder.
+/// So a remote's repository name, when there is one, names the project
+/// instead ([`remote_repo_name`]), read from local config only, never the
+/// network. A fork reads as its own repository's name, which is the
+/// upstream's unless the fork was renamed: `someone/marshal` reads as
+/// `marshal`. With no remote to go by, the folder's name stays.
 fn repo_project(cwd: &str) -> Option<String> {
+    let common = git_out(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let folder = project_of_common_dir(&common)?;
+    Some(remote_repo_name(cwd).unwrap_or(folder))
+}
+
+/// `git <args>` run in `cwd`, its output trimmed; `None` when it fails or
+/// prints nothing.
+fn git_out(cwd: &str, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .args(args)
         .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let common = String::from_utf8(out.stdout).ok()?;
-    project_of_common_dir(common.trim())
+    let text = String::from_utf8(out.stdout).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The repository name a remote of `cwd`'s repository gives (MAR-159), by
+/// [`chosen_remote`]'s rule, from local config.
+fn remote_repo_name(cwd: &str) -> Option<String> {
+    let upstream = git_out(cwd, &["symbolic-ref", "-q", "--short", "HEAD"]).and_then(|branch| {
+        git_out(
+            cwd,
+            &["config", "--get", &format!("branch.{branch}.remote")],
+        )
+    });
+    let urls = git_out(cwd, &["config", "--get-regexp", r"^remote\..*\.url$"]).unwrap_or_default();
+    let remotes: Vec<(String, String)> = urls
+        .lines()
+        .filter_map(|line| {
+            let (key, url) = line.split_once(' ')?;
+            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+            Some((name.to_string(), url.trim().to_string()))
+        })
+        .collect();
+    let url = chosen_remote(upstream.as_deref(), &remotes)?;
+    repo_name_of_url(url)
+}
+
+/// Which remote's URL names the repository (MAR-159), as `rally head` picks a
+/// remote: the branch's upstream remote; else the one remote; else `origin`.
+/// `None` with no remote, or several and none of them `origin`.
+fn chosen_remote<'a>(upstream: Option<&str>, remotes: &'a [(String, String)]) -> Option<&'a str> {
+    let url_of = |name: &str| {
+        remotes
+            .iter()
+            .find(|(remote, _)| remote == name)
+            .map(|(_, url)| url.as_str())
+    };
+    if let Some(url) = upstream.filter(|r| *r != ".").and_then(url_of) {
+        return Some(url);
+    }
+    match remotes {
+        [(_, url)] => Some(url.as_str()),
+        _ => url_of("origin"),
+    }
+}
+
+/// A repository's name from a remote URL (MAR-159): its last path part
+/// without `.git`, for `https://host/owner/name.git`,
+/// `git@host:owner/name.git`, `ssh://git@host/owner/name` and a local path
+/// alike. `None` when there's no name to take.
+fn repo_name_of_url(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    let last = url.rsplit(['/', ':', '\\']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
 }
 
 /// A repository's name from its common git directory:
@@ -2086,10 +2158,10 @@ mod tests {
         );
     }
     use super::{
-        DEFAULT_DAEMON_ADDRESS, PlaceChanges, ROSTER_MISS_TICKS, default_current_task,
-        detect_git_branch, first_daemon_address, followed_current_task, head_branch, place_changes,
-        project_of_common_dir, registered_on_roster, repo_project, repo_toplevel,
-        resolve_git_head_dir, roster_miss_step,
+        DEFAULT_DAEMON_ADDRESS, PlaceChanges, ROSTER_MISS_TICKS, chosen_remote,
+        default_current_task, detect_git_branch, first_daemon_address, followed_current_task,
+        head_branch, place_changes, project_of_common_dir, registered_on_roster, repo_name_of_url,
+        repo_project, repo_toplevel, resolve_git_head_dir, roster_miss_step,
     };
     use marshal_entities::{Session, SessionId};
     use std::process::Command;
@@ -2409,6 +2481,97 @@ mod tests {
             Some("tools")
         );
         assert_eq!(project_of_common_dir("/"), None);
+    }
+
+    /// MAR-159: a remote's repository name, from the URL forms git takes.
+    #[test]
+    fn a_remotes_url_gives_its_repository_name() {
+        for url in [
+            "https://github.com/Castor-o7/marshal.git",
+            "https://github.com/Castor-o7/marshal",
+            "https://github.com/Castor-o7/marshal/",
+            "git@github.com:Castor-o7/marshal.git",
+            "ssh://git@github.com/Castor-o7/marshal",
+            "/home/j/src/marshal",
+            "/srv/git/marshal.git",
+        ] {
+            assert_eq!(repo_name_of_url(url).as_deref(), Some("marshal"), "{url}");
+        }
+        assert_eq!(repo_name_of_url(""), None);
+        assert_eq!(repo_name_of_url("/"), None);
+    }
+
+    /// MAR-159: the upstream remote, else the one remote, else `origin`; with
+    /// several and none of them `origin`, none.
+    #[test]
+    fn the_remote_is_chosen_as_rally_head_chooses() {
+        let remotes = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(n, u)| (n.to_string(), u.to_string()))
+                .collect()
+        };
+        let two = remotes(&[("castor", "c/marshal"), ("upstream", "u/marshal-up")]);
+        assert_eq!(chosen_remote(Some("upstream"), &two), Some("u/marshal-up"));
+        assert_eq!(chosen_remote(None, &two), None);
+        assert_eq!(
+            chosen_remote(Some("."), &two),
+            None,
+            "a local upstream names no remote"
+        );
+        let one = remotes(&[("castor", "c/marshal")]);
+        assert_eq!(chosen_remote(None, &one), Some("c/marshal"));
+        let with_origin = remotes(&[("origin", "o/rally"), ("fork", "f/rally-x")]);
+        assert_eq!(chosen_remote(None, &with_origin), Some("o/rally"));
+        assert_eq!(chosen_remote(Some("gone"), &with_origin), Some("o/rally"));
+        assert_eq!(chosen_remote(None, &[]), None);
+    }
+
+    /// MAR-159: a separate clone in a folder named for a team reads as its
+    /// remote's repository; a fork as its own repository's name; with no
+    /// remote, the folder's name stays.
+    #[test]
+    fn a_separate_clone_reads_as_its_remotes_repository() {
+        let tmp = std::env::temp_dir().join(format!("marshal-clone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let clone = tmp.join("ygg-soaring-oasis");
+        std::fs::create_dir_all(&clone).unwrap();
+        git(&["init", "-q", "-b", "main"], &clone);
+        let at = clone.to_str().unwrap();
+        assert_eq!(repo_project(at).as_deref(), Some("ygg-soaring-oasis"));
+        git(
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/Castor-o7/YggdrasilSystem.git",
+            ],
+            &clone,
+        );
+        assert_eq!(repo_project(at).as_deref(), Some("YggdrasilSystem"));
+        // A fork beside it, which the branch tracks: still the repository's name.
+        git(
+            &[
+                "remote",
+                "add",
+                "mine",
+                "git@github.com:someone/YggdrasilSystem.git",
+            ],
+            &clone,
+        );
+        git(&["config", "branch.main.remote", "mine"], &clone);
+        assert_eq!(repo_project(at).as_deref(), Some("YggdrasilSystem"));
+        // A renamed fork, tracked, reads as its own name.
+        git(
+            &[
+                "remote",
+                "set-url",
+                "mine",
+                "git@github.com:someone/ygg-fork.git",
+            ],
+            &clone,
+        );
+        assert_eq!(repo_project(at).as_deref(), Some("ygg-fork"));
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     fn git(args: &[&str], cwd: &std::path::Path) {
