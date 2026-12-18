@@ -822,3 +822,18 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   holding a wait or a bridge's wake path is never reaped (MAR-6), and the day-long backstop stays for rows used
   after registering. A test registers by hooks alone and watches the row go while the waiting, bridged and used
   ones stay.
+- [ ] **MAR-128: codex-run's TUI proxy socket fits under a long TMPDIR.** Found by MAR-117's local runs: the
+  socket was `$TMPDIR/marshal-codex-tui-<uuid>.sock`, 59 bytes past TMPDIR, so a TMPDIR of 49 bytes or more put
+  it past `sun_path` (108 on Linux). The bridge failed to bind it and exited, and `codex-run` said only that the
+  bridge "exited before it was ready", then started Codex without live delivery. Done when: the socket goes in
+  TMPDIR if it fits, else `XDG_RUNTIME_DIR`, else `/tmp`; where none fits, the fallback warning says the path's
+  length and the limit and to set a shorter TMPDIR; a unit test covers each choice and the error, and
+  `codex_run_cleanup` runs `codex-run` under a 100-byte TMPDIR and its bridge comes up (it fails on main).
+- [ ] **MAR-130: The statusline doesn't knock on the daemon's door every render.** From the journal after MAR-112
+  (lucid-stag, 12-18): `marshal-shim statusline` opened a bare TCP connection to the daemon on every Claude render as
+  a reachability probe and sent nothing, so the front logged each as a refusal ("it closed before sending a
+  request"; about 38 from a1 in 8 minutes). Done when: the shim's heartbeat says whether its own link to the daemon
+  is up (`link=up|down`), and a statusline with a fresh heartbeat that says so opens no connection, showing
+  UNREACHABLE when the link is down; without one (no session, a stale heartbeat, or a shim from before this) it still
+  probes; the front's refusal for a connection that sends nothing stays, since it's what shows a port scan; a test
+  renders against a listener that counts connections (none with a fresh heartbeat, one without), and it fails on main.
