@@ -187,6 +187,9 @@ pub enum Kind {
     Cap,
     /// The TLS handshake failed.
     Handshake,
+    /// Not a refusal: a hook registered a new session (MAR-127). Its lines
+    /// have their own limiter and wording.
+    NewSession,
 }
 
 impl Kind {
@@ -246,6 +249,50 @@ pub fn flush_refusals() {
         };
         emit(line.0.level(), line.1);
     }
+}
+
+/// Log a hook request from `peer` that registered a new session (MAR-127):
+/// `what` names it and what it declared. One line per peer address a minute,
+/// as [`refused`] does, so fresh session ids from one address can't flood the
+/// journal; the next line, or [`flush_registrations`], says how many were left
+/// out. `peer` is `None` only outside the hook listener (tests).
+pub fn hook_registered(peer: Option<SocketAddr>, what: &str) {
+    let ip = peer.map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |p| p.ip());
+    let Some(admit) = registration_limiter().admit((ip, "hook", Kind::NewSession), Instant::now())
+    else {
+        return;
+    };
+    let from = peer.map_or_else(|| "an unknown peer".to_string(), |p| p.to_string());
+    let more = match (admit.shared, admit.left_out) {
+        (false, 0) => String::new(),
+        (false, n) => format!(" ({n} more new sessions from {ip} left out of the log before this)"),
+        (true, n) => format!(
+            " (over {REFUSAL_PEERS} addresses registering this minute: one line a minute for the \
+             rest; {n} more left out before this)"
+        ),
+    };
+    info(format!("[hook] new session from {from}: {what}{more}"));
+}
+
+/// Log the registrations [`hook_registered`] left out whose minute ended with
+/// no line to carry their count. Called on each cleanup sweep.
+pub fn flush_registrations() {
+    for (key, n) in registration_limiter().expired(Instant::now()) {
+        info(match key {
+            Bucket::Peer((ip, _, _)) => {
+                format!("[hook] {n} more new sessions from {ip}, left out of the log")
+            }
+            Bucket::Shared(..) => format!(
+                "[hook] {n} more new sessions from other addresses, left out of the log: over \
+                 {REFUSAL_PEERS} registering addresses"
+            ),
+        });
+    }
+}
+
+fn registration_limiter() -> &'static Limiter {
+    static LIMITER: OnceLock<Limiter> = OnceLock::new();
+    LIMITER.get_or_init(|| Limiter::new(REFUSAL_PEERS))
 }
 
 fn refusal_limiter() -> &'static Limiter {
@@ -388,6 +435,7 @@ fn match_sessions<'a>(
 pub fn sweep(ctx: &MykoServerContext) {
     name_sessions(ctx);
     flush_refusals();
+    flush_registrations();
 }
 
 /// Name the session on each open connection that has registered one since the
@@ -480,6 +528,18 @@ pub(crate) mod tests {
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn fresh_session_ids_from_one_peer_cannot_flood_the_journal() {
+        // MAR-127: one line per peer a minute, like refusals (MAR-113).
+        let peer: SocketAddr = "192.0.2.78:40000".parse().unwrap();
+        for n in 0..50 {
+            hook_registered(Some(peer), &format!("flood-{n}: operator \"x\""));
+        }
+        let lines = lines_with("192.0.2.78");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("flood-0"), "{lines:?}");
     }
 
     #[test]

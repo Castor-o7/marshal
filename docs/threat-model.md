@@ -94,8 +94,20 @@ front, which sees the real peer address (myko sees only the front's loopback add
   line per peer address and kind a minute, with a count of the rest. Past 4096 refusing addresses
   in a minute, the others share one line a minute per kind, which says so (MAR-113).
 
+A hook request that registers a session the daemon didn't have leaves one line (MAR-127):
+
+- `[hook] new session from PEER: SID: operator "O", host "H", harness "C", cwd "D" via /hook/ROUTE`,
+  plus `paired as "NAME"` under `--tls`. Later hooks for the same session leave none. Like
+  refusals, it's one line per peer address a minute, with a count of the rest, so a flood of fresh
+  session ids from one address can't flood the journal.
+
+In plain mode nothing on the hook port is checked (MAR-116): the operator, host and cwd in that
+line are what the request declared, not facts, and the peer address is the only part the daemon
+saw for itself. Under `--tls` the hook listener sits behind the TLS front on loopback, so PEER is
+`127.0.0.1` and the pairing name is what identifies the machine.
+
 So `journalctl --user -u marshal-daemon | grep 'from 192.0.2.7:'` says whether an address
-connected, when, for how long and as which session.
+connected, when, for how long and as which session, and which sessions its hooks added.
 
 ## Known gaps
 
