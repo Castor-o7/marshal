@@ -75,6 +75,7 @@ fn session(cwd: &str, identity: Option<&str>, client: Option<&str>) -> Session {
         shim_version: None,
         shim_commit: None,
         waiter_unreachable_since: None,
+        last_heard_at: None,
         harness: Some("claude".into()),
         identity: identity.map(str::to_string),
     }

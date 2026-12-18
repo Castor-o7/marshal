@@ -729,6 +729,11 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   and what it declared (operator, host, harness, cwd, route, and the pairing name under `--tls`), 20 lines
   per peer a minute and then a count, on MAR-113's limiter. Refusing hooks with no WebSocket session from their peer
   would refuse real first registrations, since SessionStart registers before the MCP shim binds.
+- [x] **MAR-134: Room mail a deaf member missed surfaces once.** Delivery review candidate 8: room mail
+  surfaced at hooks only while under an hour old (MAR-108), so a member that couldn't hear for longer
+  never saw it. Now the window reaches back to the session's `last_heard_at`, which the daemon stamps
+  whenever it reads the session's mail (always when it offers some, else once a minute), floored at
+  24 h; a session never heard gets the hour. The Codex bridge wakes on the same window.
 - [ ] **MAR-106: Later: The roster's liveness fields say what they measure.** From the 0xF triage (item 18;
   chipper-chipmunk finding 7): `last_activity_at`'s doc claimed periodic heartbeats, which don't exist, and a
   consumer measuring effort from `last_tool` or `pid` reads the shim. Done when: the docs on `Session.pid`,
