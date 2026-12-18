@@ -113,11 +113,45 @@ fn marshal_warnings(session_id: &str) -> Vec<&'static str> {
             crate::read_channels(session_id) == Some(false),
         )
     };
+    let health = health.as_ref().map(|(s, a)| (s.as_str(), *a));
     pick_warnings(
-        crate::channels::cannot_receive(),
-        health.as_ref().map(|(s, a)| (s.as_str(), *a)),
+        cannot_receive(health, crate::channels::cannot_receive),
+        health.map(|(s, a)| (status_word(s), a)),
         channels_off,
     )
+}
+
+/// Whether this session can't receive because the daemon is out of reach
+/// (MAR-130). A fresh heartbeat that says how the shim's own link stands
+/// answers it; only without one (no session, a stale or missing heartbeat, or a
+/// shim from before MAR-130) does `probe` open a connection to the daemon. The
+/// probe sends nothing, so the front logs each one as a refusal, and a
+/// statusline renders often: from a1, about 38 in 8 minutes.
+fn cannot_receive(
+    health: Option<(&str, std::time::Duration)>,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    match health
+        .filter(|(_, age)| *age <= HEALTH_STALE)
+        .and_then(|(s, _)| link_state(s))
+    {
+        Some(up) => !up,
+        None => probe(),
+    }
+}
+
+/// The heartbeat's status word: its first token.
+fn status_word(health: &str) -> &str {
+    health.split_whitespace().next().unwrap_or("")
+}
+
+/// The heartbeat's `link=up|down`, if it carries one.
+fn link_state(health: &str) -> Option<bool> {
+    health.split_whitespace().find_map(|token| match token {
+        "link=up" => Some(true),
+        "link=down" => Some(false),
+        _ => None,
+    })
 }
 
 /// Pure warning policy (testable without filesystem/network): the active
@@ -224,7 +258,9 @@ fn extract_cwd(v: &serde_json::Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEALTH_STALE, format_prefix, pick_warnings};
+    use super::{
+        HEALTH_STALE, cannot_receive, format_prefix, link_state, pick_warnings, status_word,
+    };
     use std::time::Duration;
 
     fn ok_fresh() -> Option<(&'static str, Duration)> {
@@ -303,6 +339,40 @@ mod tests {
     fn no_warnings_when_healthy_or_unknown() {
         assert!(pick_warnings(false, None, false).is_empty());
         assert!(pick_warnings(false, ok_fresh(), false).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_heartbeat_with_a_link_state_answers_without_a_probe() {
+        let fresh = Duration::from_secs(3);
+        let never = || -> bool { panic!("probed the daemon though the heartbeat said") };
+        assert!(!cannot_receive(Some(("ok link=up", fresh)), never));
+        assert!(!cannot_receive(
+            Some(("unregistered link=up", fresh)),
+            never
+        ));
+        assert!(cannot_receive(Some(("ok link=down", fresh)), never));
+    }
+
+    #[test]
+    fn without_a_fresh_link_state_the_statusline_still_probes() {
+        let fresh = Duration::from_secs(3);
+        let stale = HEALTH_STALE + Duration::from_secs(1);
+        // A shim from before MAR-130 writes no link token.
+        assert!(cannot_receive(Some(("ok", fresh)), || true));
+        assert!(!cannot_receive(Some(("ok", fresh)), || false));
+        // A stale heartbeat's link state is no longer the shim's word.
+        assert!(cannot_receive(Some(("ok link=up", stale)), || true));
+        assert!(cannot_receive(None, || true));
+    }
+
+    #[test]
+    fn the_heartbeat_line_round_trips() {
+        let line = crate::health_line("unregistered", false);
+        assert_eq!(status_word(&line), "unregistered");
+        assert_eq!(link_state(&line), Some(false));
+        assert_eq!(link_state(&crate::health_line("ok", true)), Some(true));
+        assert_eq!(status_word("ok"), "ok");
+        assert_eq!(link_state("ok"), None);
     }
 
     #[test]
