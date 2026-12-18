@@ -250,12 +250,6 @@ launcher.
   the PR's head. Upstream has the same test, so the fix is its own commit, touching only
   `crates/shim/tests/claude_hook.rs`, for a later upstream PR if the operator wants one.
   Done (#67), merged in ea4299f.
-- [ ] **MAR-79: Design: two-phase delivery, so mail taken mid-turn isn't lost.** A Claude session's
-  background `claude-hook wait` acks mail when it hands it over, so the daemon marks it read while
-  Claude Code still holds it until the turn ends, and a crash or `/exit` in between loses it.
-  Design only. Done when: [two-phase-delivery.md](two-phase-delivery.md) sets out the gap and what's
-  already safe, proposes offer-then-confirm from the session's own transcript (and the smaller Codex
-  gap), and lists what changes, the tests it needs and the questions for the operator (#100).
 - [x] **MAR-82: Durability: Two-phase delivery for Claude sessions.** The build of MAR-79, with the
   operator's answers (2026-11-09): confirm "seen" from the session's own transcript; re-offer after
   6 h unconfirmed (at least once); Claude first, with Codex as its own story; built and proven on
@@ -284,6 +278,14 @@ launcher.
   session end and re-offered after 6 h, as for Claude; a plain `codex` with no bridge keeps today's
   behaviour unless such evidence exists for it too; and a live check kills Codex between its hook and
   the model, and the mail arrives once.
+- [ ] **MAR-79: Supporting: Design two-phase delivery, so mail taken mid-turn isn't lost.** Found in
+  MAR-70 and MAR-73: a Claude session's background `claude-hook wait` takes a message as soon as it's
+  sent, and the daemon records it read then, but Claude Code holds it until the turn ends. If the
+  session crashes or exits first, the message is marked read and never seen. Muster has the same
+  design. Done when: [two-phase-delivery.md](two-phase-delivery.md) proposes offering mail first and confirming it only at the
+  session's next hook (or another way to know the model saw it), covering Claude and Codex, MAR-3's
+  "never offered twice", restarts and succession (MAR-42), with what changes in the daemon and the
+  shim, for the watchman to take to Josh. Design only: no code.
 - [ ] **MAR-108: Supporting: A broadcast wakes a parked session, as a DM does.** Rally 0xF triage 6,
   part 1. A broadcast was ambient: it never woke anyone or showed at a hook, so a session parked
   waiting missed it until someone read the room. Done when: a broadcast of the last hour
@@ -830,6 +832,6 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   it. Done when: `.gitattributes` gives `docs/roadmap.md merge=union`, so a merge-in, or a merge made locally and
   pushed, keeps both appended entries; `scripts/ci/test_roadmap.py`, run by `check`, fails when a story's entry
   appears twice (what a union merge does to an entry both sides edited), with no exceptions: MAR-78 and MAR-79 were
-  already twice, and each keeps the text its closing PR wrote (#99, #100), which matches its ledger title; and the watchman's trial of merging locally when only the
+  already twice, and each keeps the text its closing PR wrote (#99, #100), the one Rally verified; and the watchman's trial of merging locally when only the
   roadmap conflicts is written in CONTRIBUTING.md, with `scripts/local_merge_check.py` to check that such a merge is
   the pull request's diff and nothing else, tested on a union merge, one with an extra line, and a wrong head.
