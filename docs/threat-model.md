@@ -207,5 +207,12 @@ Honest, and each with where it closes.
   tell one writer from another, and it would change the plain daemon's admission. Under pairing,
   `SessionBinding` refuses these for a session the principal doesn't hold (MAR-80; the deletes
   since MAR-141).
-- **Not yet run outside loopback tests**: no IPv6 run, no Windows run of TLS or pairing, not yet on
-  Murph with a real paired machine.
+- **Run, and not yet run, outside loopback tests.** Run on scratch (12-18): pairing, hooks through
+  the front, wakes, a daemon restart and a revoke between two network namespaces joined by a veth
+  pair. That covers a paired machine over a real non-loopback link, an IPv6-only link (the
+  journal names the v6 peer, MAR-133), and a restart with the store in Postgres (pairings,
+  sessions and stored mail survive). The restart run also showed MAR-83's gap above in action: a
+  host session posing as a parked remote session before that session's first hook was accepted,
+  and the owner's own hook was then refused. Not yet run: macOS, a Windows run of TLS or
+  pairing, a real Claude Code (the rehearsals use a stand-in that runs the same shim and hooks),
+  or on Murph with a real paired machine.
