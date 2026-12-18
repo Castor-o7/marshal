@@ -27,4 +27,6 @@ pub mod tls;
 pub fn link() {
     auto_rooms::link();
     nickname_assign::link();
+    // MAR-143: what follows a client's LeaveSession.
+    marshal_entities::install_leave(std::sync::Arc::new(sessions::after_leave));
 }

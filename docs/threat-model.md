@@ -191,7 +191,9 @@ Honest, and each with where it closes.
 - **In plain mode, a client may write or delete any Session row, and nothing records it.** A raw
   `Session` SET or DEL from a client, or myko's generated `DeleteSession`/`DeleteSessions`, can
   replace or remove another session's row, and none of them passes the Session write lock
-  (MAR-136). The web console and the opencode, pi and prime-agent plugins register this way today.
+  (MAR-136). The opencode, pi and prime-agent plugins register this way today (MAR-142 moves
+  them); the shim and the web console register and leave through locked commands (MAR-143), and use
+  a raw event or `DeleteSession` only with a daemon that lacks them.
   It isn't refused because those clients would stop working. It isn't logged because myko asks an
   authorizer only when an auth provider is installed, and plain mode has none. Installing one to
   log would admit every plain connection as the same anonymous caller, with no peer, which can't

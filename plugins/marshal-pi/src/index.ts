@@ -261,7 +261,7 @@ async function init(pi: ExtensionAPI) {
     if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
     if (sessionId && daemon) {
       daemon.deregisterSession(sessionId);
-      daemon.stop();
+      await daemon.stop();
     }
     sessionId = undefined;
     sessionCtx = undefined;

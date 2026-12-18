@@ -199,3 +199,29 @@ function stripUndefined(o: Record<string, unknown>): Record<string, unknown> {
   }
   return out;
 }
+
+/** Register (or re-register) a roster row (MAR-142). The daemon merges it with
+ *  the row it holds, under its Session write lock (`update_registered_session`),
+ *  so the fields it writes itself (`lastHeardAt`, `currentTaskAt`) survive.
+ *  A raw `Session` SET replaces the whole row with this client's copy, which
+ *  carries none of them, so a reconnect's re-SET wiped them. */
+export function registerSessionCommand(session: SessionItem): MarshalCommand<void> {
+  return { commandId: "RegisterSession", command: { session } };
+}
+
+/** Leave the roster as a command (MAR-142, with MAR-143's `LeaveSession`):
+ *  the daemon deletes the caller's own row through `sessions::delete` under
+ *  the Session write lock and releases its binding. Commands run in order on a
+ *  connection, so the leave can't overtake the RegisterSession before it and
+ *  leave the row behind, as a raw DEL event could. An id with no row is a
+ *  no-op, so a retry is safe. */
+export function leaveSessionCommand(id: string): MarshalCommand<unknown> {
+  return { commandId: "LeaveSession", command: { id } };
+}
+
+/** What a daemon from before a command answers, so the caller can fall back to
+ *  the raw event that daemon understands. */
+export function isMissingCommand(error: unknown, commandId: string): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.includes(`Command handler not found: ${commandId}`);
+}

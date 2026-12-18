@@ -28,6 +28,7 @@ console_error_panic_hook = "0.1"
 log = { workspace = true }
 myko = { workspace = true }
 myko-leptos = { workspace = true }
+hyphae = { workspace = true }
 marshal-entities = { workspace = true }
 
 # Pulse shared design system + dockable-pane workspace. pulse-leptos-ui is the

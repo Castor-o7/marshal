@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hyphae::{Gettable, Materialize};
 use marshal_entities::{
-    RegisterSession, Session, SessionId, SetSessionActivity, SetSessionActivityAt,
-    SetSessionCurrentTask, SetSessionGitBranch, SetSessionLastActivityAt, SetSessionLastTool,
-    SetSessionLastToolAt, SetSessionSessionName, SetSessionWaiterUnreachableSince,
+    LeaveSession, MessageOffer, MessageOfferId, RegisterSession, Session, SessionId,
+    SetSessionActivity, SetSessionActivityAt, SetSessionCurrentTask, SetSessionGitBranch,
+    SetSessionLastActivityAt, SetSessionLastTool, SetSessionLastToolAt, SetSessionSessionName,
+    SetSessionWaiterUnreachableSince,
 };
 use myko::{
     command::{CommandContext, CommandHandler, CommandIdStatic},
@@ -170,6 +171,100 @@ fn a_setter_that_races_a_forget_never_brings_the_row_back() {
 }
 
 #[test]
+fn a_setter_that_races_a_leave_never_brings_the_row_back() {
+    // MAR-143: a client's LeaveSession deletes under the same lock.
+    let ctx = setup();
+    for round in 0..300 {
+        let id = format!("leaving-{round}");
+        register(&ctx, session(&id));
+        let stop = Arc::new(AtomicBool::new(false));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let (ctx, id, stop, wrote) = (ctx.clone(), id.clone(), stop.clone(), wrote.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let set = SetSessionLastToolAt {
+                        id: sid(&id),
+                        last_tool_at: Some(1),
+                    }
+                    .execute(conn(&ctx, "SetSessionLastToolAt"));
+                    if set.is_ok() {
+                        wrote.store(true, Ordering::Release);
+                    }
+                }
+            })
+        };
+        while !wrote.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        LeaveSession { id: sid(&id) }
+            .execute(conn(&ctx, "LeaveSession"))
+            .expect("leave");
+        stop.store(true, Ordering::Relaxed);
+        setter.join().unwrap();
+        assert!(
+            row(&ctx, &id).is_none(),
+            "round {round}: the setter wrote {id} back"
+        );
+    }
+}
+
+#[test]
+fn leaving_drops_the_sessions_offers_and_is_safe_to_repeat() {
+    // MAR-143: the daemon's after-leave steps run, as at a hook's session end.
+    let ctx = setup();
+    register(&ctx, session("leaver"));
+    register(&ctx, session("stayer"));
+    for who in ["leaver", "stayer"] {
+        let offer = MessageOffer {
+            id: MessageOfferId(Arc::from(MessageOffer::make_id("m1", who).as_str())),
+            message_id: marshal_entities::MessageId(Arc::from("m1")),
+            session_id: sid(who),
+            offered_at: 1,
+        };
+        let event = myko::wire::MEvent::from_item(
+            &offer,
+            myko::wire::MEventType::SET,
+            &Uuid::new_v4().to_string(),
+        );
+        ctx.apply_event_batch(vec![event]).expect("offer");
+    }
+    let offers_of = |who: &str| {
+        ctx.registry
+            .get(MessageOffer::ENTITY_NAME_STATIC)
+            .map(|store| {
+                store
+                    .entries()
+                    .materialize()
+                    .get()
+                    .into_iter()
+                    .filter_map(|(_, item)| myko::utils::downcast_item::<MessageOffer>(&item))
+                    .filter(|o| o.session_id.0.as_ref() == who)
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(offers_of("leaver"), 1);
+
+    LeaveSession { id: sid("leaver") }
+        .execute(conn(&ctx, "LeaveSession"))
+        .expect("leave");
+    assert!(row(&ctx, "leaver").is_none());
+    assert_eq!(offers_of("leaver"), 0, "its offers go with it");
+    assert!(row(&ctx, "stayer").is_some(), "only its own row");
+    assert_eq!(offers_of("stayer"), 1, "and only its own offers");
+
+    LeaveSession { id: sid("leaver") }
+        .execute(conn(&ctx, "LeaveSession"))
+        .expect("leaving again is a no-op, not an error");
+    LeaveSession {
+        id: sid("never-was"),
+    }
+    .execute(conn(&ctx, "LeaveSession"))
+    .expect("so is leaving a session that never was");
+}
+
+#[test]
 fn a_setter_for_a_gone_session_is_refused_and_writes_nothing() {
     let ctx = setup();
     let refused = SetSessionLastTool {
@@ -236,6 +331,23 @@ fn the_hand_written_setters_keep_the_generated_wire_shape() {
     assert_eq!(s.waiter_unreachable_since, Some(8));
     let s: SetSessionCurrentTask = parse(serde_json::json!({"id": "s", "currentTask": null}));
     assert!(s.current_task.is_none());
+    // MAR-143's LeaveSession has the same `{id}` shape.
+    let s: LeaveSession = parse(serde_json::json!({"id": "s"}));
+    assert_eq!(s.id, sid("s"));
+    assert_eq!(
+        serde_json::to_value(LeaveSession { id: sid("s") }).unwrap(),
+        serde_json::json!({"id": "s"})
+    );
+    assert_eq!(LeaveSession::COMMAND_ID, "LeaveSession");
+    // And the daemon finds a handler by that id, as myko's WebSocket
+    // dispatch does; without one a client would be told "Command handler
+    // not found" and fall back to DeleteSession.
+    setup();
+    assert!(
+        myko::inventory::iter::<myko::command::CommandHandlerRegistration>()
+            .any(|r| r.command_id == "LeaveSession"),
+        "a LeaveSession handler is registered"
+    );
     // And they serialise back the same way, nulls included.
     let out = serde_json::to_value(SetSessionActivityAt {
         id: sid("s"),
