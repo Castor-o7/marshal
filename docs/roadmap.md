@@ -955,3 +955,13 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   machine, IPv6 with the v6 peer in the journal, a Postgres-backed restart keeping pairings, sessions and mail),
   that the restart run showed MAR-83's gap happening, and what's still not run (macOS, Windows TLS and pairing,
   a real Claude Code, on Murph with a real paired machine).
+- [ ] **MAR-148: The inbox reads oldest first, in send order.** From rugged-gull's 0xF finding M4: a burst of 25 came
+  back newest first and shuffled within a millisecond, the oldest five last. Josh meant "the inbox acted as a queue"
+  under Muster. Done when:
+  - an unread read (`ReadMessages { unread: true }`, the hook inbox, the plugins' pulls) is oldest first by
+    `(sent_at, id)`, and its `limit` keeps the oldest; other reads stay newest first, with the same tie-break;
+  - the hook inbox drops leased and offered (MAR-82) mail before taking its 20, so old offers can't hide newer mail;
+  - its `remaining` counts what's still waiting.
+
+  Tested by `hook_inbox_order`: a 25-message burst reads 1–20 then 21–25, twenty standing offers don't hide 21–25,
+  and a history read stays newest first. All three fail on the old code.
