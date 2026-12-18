@@ -881,11 +881,25 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   delete releases what it names, as a client's `Session` DEL does. Every current user deletes its own
   row (the shim on exit, on id drift and after `marshal send`; launch's first task), v0.60.2
   included. Plain mode is unchanged; the threat model says what it leaves open.
-- [ ] **The TS plugins' reconnect re-SET clears fields the daemon writes.** On reconnect, opencode, pi
+- [ ] **MAR-142: The TS plugins' reconnect re-SET clears fields the daemon writes.** On reconnect, opencode, pi
   and prime-agent re-SET every Session row from a cached copy, which has no `last_heard_at`,
   `waiter_unreachable_since` or `current_task`. So each reconnect blanks them: MAR-134's mail
   catch-up window resets to the hour, and a waiter's unreachable mark goes. First of this list, since
   `last_heard_at` made it a real fault. Fix: re-register with `RegisterSession`, which keeps the
+  daemon's fields (`update_registered_session`), instead of a raw SET. Done when: each plugin registers,
+  on every turn and every reconnect, through `RegisterSession`, falling back to a raw SET only on
+  "Command handler not found" from an older daemon (as the shim does), and leaves through a command
+  (MAR-143's `LeaveSession`, a raw DEL only for an older daemon) so the leave can't overtake the
+  registration; `stop` waits up to a second for the leave's answer before closing; and a test per
+  plugin against the real daemon cuts the connection and shows `currentTaskAt`, which the daemon
+  stamps, survives the reconnect (it came back empty before). `current_task` itself was never lost
+  (the plugins keep it in their copy), and `waiter_unreachable_since` is declared by its own client,
+  so registration rightly takes the client's value.
+- [ ] **The web console and the TS plugins register with `RegisterSession` and leave with a locked
+  command.** Today they register by raw `Session` SET (the console re-SETs its whole row every 5 s)
+  and leave by raw DEL, outside the Session write lock (MAR-136). A daemon `LeaveSession` command that
+  deletes through `sessions::delete` gives them a locked way out; `RegisterSession` already goes
+  through the lock.
   daemon's fields (`update_registered_session`), instead of a raw SET.
 - [x] **MAR-143: A locked `LeaveSession` for every client; the shim and the web console leave and
   register through locked commands.** The second of MAR-141's follow-ups, daemon and Rust side (the
@@ -912,3 +926,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `marshal-ui` hasn't compiled for `wasm32-unknown-unknown` since. Only upstream's release job built it,
   and that never runs on this fork. The explicit re-export goes (`pub use session::*` already exports
   both names where they exist), and the `check` job and `.ci/local.toml` build `marshal-ui` for wasm.
+- [ ] **MAR-144: The threat model's "not yet run" line says what the 12-18 rehearsals ran.** From the TLS and
+  pairing turn-on rehearsals (lucid-stag, 12-18): the line still said "no IPv6 run". Two scratch rehearsals
+  between network namespaces ran pairing, hooks through the front, wakes, a restart and a revoke on an IPv6-only
+  link and with the store in Postgres. Done when: the line says what those covered (a non-loopback paired
+  machine, IPv6 with the v6 peer in the journal, a Postgres-backed restart keeping pairings, sessions and mail),
+  that the restart run showed MAR-83's gap happening, and what's still not run (macOS, Windows TLS and pairing,
+  a real Claude Code, on Murph with a real paired machine).
