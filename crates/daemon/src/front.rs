@@ -21,6 +21,13 @@
 //! rewrites `/myko` to the secret when it forwards; a direct connection to
 //! myko's port on `/myko` or `/myko/mcp` finds nothing (404).
 //!
+//! The front also forwards the hook listener's endpoints (`/hook/*`, and
+//! `/pair`) to it, unchanged (MAR-122), so a machine that can reach only the
+//! WebSocket port has its hooks too, as Muster's gate gave it. They pass the
+//! same `Origin` rule, and, like a message on an open WebSocket, a forwarded
+//! hook request writes no journal line of its own (MAR-112): an agent posts one
+//! per tool call. The hook listener's own port stays, for shims from before.
+//!
 //! The `Origin` rule: a request with no `Origin` is from a program (the shim,
 //! Rally, curl), since browsers send one on every WebSocket upgrade and every
 //! POST. A request with an `Origin` passes only if `MARSHAL_ALLOWED_ORIGINS`
@@ -171,6 +178,22 @@ pub fn check_myko(head: &Head<'_>, ws_path: &str, allowed: &[String]) -> Result<
 
 /// The public WebSocket path clients dial (`MYKO_WS_PATH`, default `/myko`),
 /// and the secret paths myko itself serves on behind the front.
+/// Whether a request is for the hook listener rather than myko (MAR-122).
+pub fn is_hook_path(path: &str) -> bool {
+    path.starts_with("/hook/") || path == "/pair"
+}
+
+/// The address to forward hook requests to: the hook listener's own, with an
+/// unspecified address (it binds `0.0.0.0` in plain mode) made loopback.
+pub fn hook_upstream(bound: SocketAddr) -> SocketAddr {
+    let ip = match bound.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    SocketAddr::new(ip, bound.port())
+}
+
 pub struct Paths {
     /// What clients ask for, and the only path the front forwards.
     pub public_ws: String,
@@ -290,6 +313,7 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
     mut client: S,
     peer: SocketAddr,
     upstream: SocketAddr,
+    hooks: Option<SocketAddr>,
 ) -> std::io::Result<()> {
     use crate::conn_log::Kind;
     use crate::conn_log::{self, origin_verdict};
@@ -331,7 +355,14 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
     let text = String::from_utf8_lossy(&buf[..end]);
     let head = Head::parse(&text);
     let origin = head.header("origin");
-    if let Err(refusal) = check_myko(&head, ws_path, allowed_origins()) {
+    // A hook request goes to the hook listener (MAR-122), past the same
+    // `Origin` rule; the rest is myko's WebSocket or nothing.
+    let to_hooks = hooks.filter(|_| is_hook_path(head.path()));
+    let verdict = match to_hooks {
+        Some(_) => check_origin(&head, allowed_origins()),
+        None => check_myko(&head, ws_path, allowed_origins()),
+    };
+    if let Err(refusal) = verdict {
         match refusal {
             Refusal::Origin => conn_log::refused(
                 "front",
@@ -373,6 +404,9 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
         head.path(),
         origin_verdict(origin)
     );
+    if let Some(hooks) = to_hooks {
+        return forward_hook(client, peer, hooks, &buf, &what).await;
+    }
     let mut inner = match TcpStream::connect(upstream).await {
         Ok(inner) => inner,
         Err(e) => {
@@ -422,6 +456,38 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// The status code on a response head's first line.
+/// Pass a hook request to the hook listener as it came, and its reply back.
+/// No line for it: it's one per tool call (MAR-112). A `/hook/wait` is held
+/// open for minutes, so nothing here waits on the reply.
+async fn forward_hook<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
+    peer: SocketAddr,
+    hooks: SocketAddr,
+    buf: &[u8],
+    what: &str,
+) -> std::io::Result<()> {
+    let mut inner = match TcpStream::connect(hooks).await {
+        Ok(inner) => inner,
+        Err(e) => {
+            crate::conn_log::refused(
+                "front",
+                crate::conn_log::Kind::Upstream,
+                peer,
+                &format!("{what}: the hook listener couldn't be reached ({e})"),
+            );
+            let reply =
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            client.write_all(reply.as_bytes()).await?;
+            let _ = client.shutdown().await;
+            return Ok(());
+        }
+    };
+    let _ = inner.set_nodelay(true);
+    inner.write_all(buf).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut inner).await?;
+    Ok(())
+}
+
 fn response_status(head: &[u8]) -> Option<u16> {
     let line = head.split(|b| *b == b'\r').next()?;
     std::str::from_utf8(line)
@@ -434,7 +500,7 @@ fn response_status(head: &[u8]) -> Option<u16> {
 
 /// Plain mode's front: accept on `listener`, gate each connection, forward to
 /// myko on `upstream`. Runs forever.
-pub async fn serve_plain(listener: TcpListener, upstream: SocketAddr) {
+pub async fn serve_plain(listener: TcpListener, upstream: SocketAddr, hooks: Option<SocketAddr>) {
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -446,7 +512,7 @@ pub async fn serve_plain(listener: TcpListener, upstream: SocketAddr) {
         };
         let _ = tcp.set_nodelay(true);
         tokio::spawn(async move {
-            if let Err(e) = gate_and_forward(tcp, peer, upstream).await {
+            if let Err(e) = gate_and_forward(tcp, peer, upstream, hooks).await {
                 log::debug!("[front] connection from {peer} ended: {e}");
             }
         });
