@@ -780,3 +780,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   binding is one of them, both in the 5 s self-check (which then registers again within ~10 s) and in the
   hold-until-registered before a write; an unread list falls back to the old test; with an end-to-end test against
   the real daemon and shim that fails on the old check.
+- [ ] **MAR-128: codex-run's TUI proxy socket fits under a long TMPDIR.** Found by MAR-117's local runs: the
+  socket was `$TMPDIR/marshal-codex-tui-<uuid>.sock`, 59 bytes past TMPDIR, so a TMPDIR of 49 bytes or more put
+  it past `sun_path` (108 on Linux). The bridge failed to bind it and exited, and `codex-run` said only that the
+  bridge "exited before it was ready", then started Codex without live delivery. Done when: the socket goes in
+  TMPDIR if it fits, else `XDG_RUNTIME_DIR`, else `/tmp`; where none fits, the fallback warning says the path's
+  length and the limit and to set a shorter TMPDIR; a unit test covers each choice and the error, and
+  `codex_run_cleanup` runs `codex-run` under a 100-byte TMPDIR and its bridge comes up (it fails on main).
