@@ -649,19 +649,69 @@ fn sweep_once(
 
     for id in to_delete {
         log::info!("[cleanup] DELing abandoned session {}", id);
-        if let Err(e) = ctx.del_by_id(Session::ENTITY_NAME_STATIC, &id) {
-            log::warn!("[cleanup] del session {} failed: {}", id, e);
-            continue;
+        if drop_session(ctx, &id, now_ms) {
+            disconnected_since.remove(&id);
         }
-        // Seen go now, not on the next tick's observation, so this tick's
-        // membership sweep already knows it may be taken over (MAR-19).
-        crate::succession::record_removed(&id, now_ms);
-        crate::auth::session_binding::release(&id);
-        disconnected_since.remove(&id);
-        // Its offers go with it, as at SessionEnd (MAR-82): the mail was never
-        // marked read, so it's unread for the session if it comes back, or,
-        // by MAR-42, for its successor.
-        drop_offers_of(ctx, &id);
+    }
+    sweep_revoked(ctx, now_ms);
+}
+
+/// DEL a session and what goes with it: its binding, its offers, and (through
+/// succession and the membership sweep) its rooms. Its stored mail stays. The
+/// one way the sweeper removes a session. False if the DEL failed.
+fn drop_session(ctx: &MykoServerContext, id: &str, now_ms: i64) -> bool {
+    if let Err(e) = ctx.del_by_id(Session::ENTITY_NAME_STATIC, id) {
+        log::warn!("[cleanup] del session {} failed: {}", id, e);
+        return false;
+    }
+    // Seen go now, not on the next tick's observation, so this tick's
+    // membership sweep already knows it may be taken over (MAR-19).
+    crate::succession::record_removed(id, now_ms);
+    crate::auth::session_binding::release(id);
+    // Its offers go with it, as at SessionEnd (MAR-82): the mail was never
+    // marked read, so it's unread for the session if it comes back, or,
+    // by MAR-42, for its successor.
+    drop_offers_of(ctx, id);
+    true
+}
+
+/// Drop at once the sessions of a machine that has been unpaired (MAR-138).
+/// Its token is refused within a second, so its rows would otherwise sit on
+/// the roster, looking live, until the reconnect grace ran out. Keyed on who
+/// holds each session, not on the host a session declares: a local session
+/// calling itself by the revoked machine's name stays. After a daemon
+/// restart the holders are unknown until each session's next hook (MAR-83),
+/// so a revoke then waits for the grace as before. Stored mail stays: paired
+/// again, the machine is offered it on its first hook.
+fn sweep_revoked(ctx: &MykoServerContext, now_ms: i64) {
+    let Some(store) = crate::pairing::store() else {
+        return;
+    };
+    // Unreadable, nobody is taken to be unpaired.
+    let Ok(paired) = store.names() else {
+        return;
+    };
+    let present = ctx
+        .registry
+        .get(Session::ENTITY_NAME_STATIC)
+        .map(|sessions| {
+            sessions
+                .entries()
+                .materialize()
+                .get()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<HashSet<Arc<str>>>()
+        });
+    for (id, machine) in crate::auth::session_binding::held_by_unpaired(&paired) {
+        if present.as_ref().is_some_and(|p| p.contains(&id)) {
+            log::info!(
+                "[cleanup] dropped session {id}: its machine {machine}'s pairing was revoked"
+            );
+            drop_session(ctx, &id, now_ms);
+        } else {
+            crate::auth::session_binding::release(&id);
+        }
     }
 }
 

@@ -153,6 +153,21 @@ impl Table {
         )
     }
 
+    /// The sessions a paired machine holds that `still_paired` no longer
+    /// names, each with that machine (MAR-138). The local principal's
+    /// sessions are never among them, whatever host they declare.
+    #[must_use]
+    pub fn held_by_unpaired(&self, still_paired: impl Fn(&str) -> bool) -> Vec<(Arc<str>, String)> {
+        self.lock()
+            .iter()
+            .filter_map(|(session, owner)| {
+                paired_machine(owner)
+                    .filter(|machine| !still_paired(machine))
+                    .map(|machine| (session.clone(), machine.to_owned()))
+            })
+            .collect()
+    }
+
     /// The key (see [`principal_key`]) of whoever holds `session`.
     #[must_use]
     pub fn owner_of(&self, session: &str) -> Option<String> {
@@ -429,6 +444,17 @@ pub fn release(session: &str) -> bool {
     installed()
         .as_ref()
         .is_some_and(|Installed { table, .. }| table.release(session))
+}
+
+/// The sessions held by a paired machine that `paired` no longer names, each
+/// with that machine (MAR-138). Empty with no binding installed (plain mode).
+#[must_use]
+pub fn held_by_unpaired(paired: &[String]) -> Vec<(Arc<str>, String)> {
+    installed()
+        .as_ref()
+        .map_or_else(Vec::new, |Installed { table, .. }| {
+            table.held_by_unpaired(|machine| paired.iter().any(|p| p == machine))
+        })
 }
 
 /// For succession (MAR-83): whether two sessions are, or were, one
@@ -897,6 +923,47 @@ mod tests {
         assert_eq!(same_principal("codex-3", "nobody"), Some(false));
         *installed() = None;
         assert_eq!(same_principal("codex-3", "codex-3"), None, "plain mode");
+    }
+
+    #[test]
+    fn only_an_unpaired_machines_sessions_are_held_by_the_unpaired() {
+        let machine = |name: &str| {
+            principal_key(&Principal {
+                issuer: crate::pairing::ISSUER.into(),
+                subject: name.into(),
+                kind: PrincipalKind::Agent,
+            })
+        };
+        let table = Table::default();
+        table.claim(Some(&machine("laptop")), "s-laptop").unwrap();
+        table.claim(Some(&machine("desk")), "s-desk").unwrap();
+        table
+            .claim(Some(&machine(crate::pairing::LOCAL_NAME)), "s-host")
+            .unwrap();
+        table
+            .claim(Some(&principal_key(&principal("laptop"))), "s-other-issuer")
+            .unwrap();
+
+        let still = |paired: &'static [&'static str]| move |m: &str| paired.contains(&m);
+        assert!(
+            table
+                .held_by_unpaired(still(&["laptop", "desk"]))
+                .is_empty()
+        );
+        assert_eq!(
+            table.held_by_unpaired(still(&["desk"])),
+            vec![(Arc::from("s-laptop"), "laptop".to_string())],
+            "the laptop's session only: not the host's, nor another issuer's laptop"
+        );
+        let mut both = table.held_by_unpaired(still(&[]));
+        both.sort();
+        assert_eq!(
+            both,
+            vec![
+                (Arc::from("s-desk"), "desk".to_string()),
+                (Arc::from("s-laptop"), "laptop".to_string()),
+            ]
+        );
     }
 
     #[test]
