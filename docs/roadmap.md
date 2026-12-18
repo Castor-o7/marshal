@@ -907,3 +907,8 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `SessionBinding` sees the principal on every write, so a refused write to another's row can say who
   tried, one line per writer per minute through MAR-127's limiter. Tied to turning on TLS and pairing;
   plain mode can't do it (threat model).
+- [x] **MAR-146: The web UI builds for wasm again, and CI builds it.** MAR-85 (cf28162d, 2026-11-09)
+  re-exported `session::paired_machine` from `marshal-entities`, and that function is native-only, so
+  `marshal-ui` hasn't compiled for `wasm32-unknown-unknown` since. Only upstream's release job built it,
+  and that never runs on this fork. The explicit re-export goes (`pub use session::*` already exports
+  both names where they exist), and the `check` job and `.ci/local.toml` build `marshal-ui` for wasm.
