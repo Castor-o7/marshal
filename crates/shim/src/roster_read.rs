@@ -79,7 +79,10 @@ fn view(
                     "project": s.project,
                     "cwd": s.cwd,
                     "git_branch": s.git_branch,
+                    // The shim's own pid; `agent_pid` is the agent's (MAR-150), "unknown" if
+                    // its shim didn't say.
                     "pid": s.pid,
+                    "agent_pid": marshal_entities::agent_pid_shown(s),
                     "channels_enabled": s.channels_enabled,
                     // MAR-114: since when its wait hook can't reach the daemon.
                     "waiter_unreachable_since": s.waiter_unreachable_since,
@@ -170,6 +173,7 @@ mod tests {
             channels_enabled: None,
             acks_pushes: None,
             current_task_at: None,
+            agent_pid: None,
             shim_version: None,
             shim_commit: None,
             waiter_unreachable_since: None,
