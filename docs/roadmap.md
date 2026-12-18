@@ -853,3 +853,9 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   already twice, and each keeps the text its closing PR wrote (#99, #100), the one Rally verified; and the watchman's trial of merging locally when only the
   roadmap conflicts is written in CONTRIBUTING.md, with `scripts/local_merge_check.py` to check that such a merge is
   the pull request's diff and nothing else, tested on a union merge, one with an extra line, and a wrong head.
+- [x] **MAR-140: The sweeper reaps a session only if its row is unchanged since it chose it.** The sweeper
+  chose its dead sessions from one read of the store and deleted them after, without looking again, so a
+  hook, setter or re-registration landing in between was reaped anyway (soaring-oasis's read of MAR-136;
+  the registration self-check put it back within seconds). `sessions::delete_if` re-reads the row under
+  the Session write lock and deletes only if it's the row the sweep judged; otherwise it stays, and the
+  next sweep judges it afresh ("not reaping session … it changed").

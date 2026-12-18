@@ -602,7 +602,8 @@ fn sweep_once(
     crate::succession::observe(&rows, &live_client_ids, now_ms);
     crate::succession::observe_bridges(&bridged_sessions(ctx, now_ms), now_ms);
     let held = held_waits(ctx, now_ms);
-    let mut to_delete: Vec<Arc<str>> = Vec::new();
+    // Each with the row as this sweep judged it (MAR-140).
+    let mut to_delete: Vec<(Arc<str>, Session)> = Vec::new();
     let mut still_disconnected: HashSet<Arc<str>> = HashSet::new();
 
     for (id, item) in session_store.entries().materialize().get() {
@@ -648,7 +649,7 @@ fn sweep_once(
                 .max()
                 .unwrap_or(0);
                 if now_ms.saturating_sub(last_signal_ms) >= limit.as_millis() as i64 {
-                    to_delete.push(id);
+                    to_delete.push((id, session));
                 }
             }
             // WS shim session bound to a live client: healthy.
@@ -691,7 +692,7 @@ fn sweep_once(
                                 );
                             }
                         }
-                        None => to_delete.push(id),
+                        None => to_delete.push((id, session)),
                     }
                 }
             }
@@ -704,13 +705,35 @@ fn sweep_once(
     KEPT_LOGGED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .retain(|id| still_disconnected.contains(id) && !to_delete.contains(id));
+        .retain(|id| still_disconnected.contains(id) && !to_delete.iter().any(|(d, _)| d == id));
 
-    for id in to_delete {
-        log::info!("[cleanup] DELing abandoned session {}", id);
-        if let Err(e) = crate::sessions::delete(ctx, &id) {
-            log::warn!("[cleanup] del session {} failed: {}", id, e);
-            continue;
+    reap_chosen(ctx, to_delete, disconnected_since, now_ms);
+}
+
+/// Reap the sessions a sweep chose, each only if its row is still the one the
+/// sweep judged (MAR-140): a hook, a setter or a re-registration that landed
+/// between the choice and the delete means it's alive, so it stays, and the
+/// next sweep judges it afresh. The check and the delete are one step under
+/// the Session write lock, so nothing can land between them.
+fn reap_chosen(
+    ctx: &MykoServerContext,
+    chosen: Vec<(Arc<str>, Session)>,
+    disconnected_since: &mut HashMap<Arc<str>, Instant>,
+    now_ms: i64,
+) {
+    for (id, judged) in chosen {
+        match crate::sessions::delete_if(ctx, &id, |row| *row == judged) {
+            Ok(true) => log::info!("[cleanup] DELed abandoned session {}", id),
+            Ok(false) => {
+                log::info!(
+                    "[cleanup] not reaping session {id}: it changed (or went) since this sweep chose it"
+                );
+                continue;
+            }
+            Err(e) => {
+                log::warn!("[cleanup] del session {} failed: {}", id, e);
+                continue;
+            }
         }
         // Seen go now, not on the next tick's observation, so this tick's
         // membership sweep already knows it may be taken over (MAR-19).
@@ -1225,6 +1248,78 @@ mod tests {
         set_ws_session(&ctx, "logged-once", "other-client");
         sweep_once(&ctx, &mut disconnected_since, &grace());
         assert!(!KEPT_LOGGED.lock().unwrap().contains("logged-once"));
+    }
+
+    /// `id`'s row as the store holds it now.
+    fn row_now(ctx: &MykoServerContext, id: &str) -> Option<Session> {
+        ctx.registry
+            .get(Session::ENTITY_NAME_STATIC)?
+            .entries()
+            .materialize()
+            .get()
+            .into_iter()
+            .filter_map(|(_, item)| downcast_item::<Session>(&item))
+            .find(|s| s.id.0.as_ref() == id)
+    }
+
+    #[test]
+    fn a_session_written_after_the_sweep_chose_it_is_not_reaped() {
+        // MAR-140: the sweep judged it dead, then a hook landed (as
+        // `/hook/post-tool-use` writes last_tool_at) before the delete.
+        let ctx = setup();
+        set_ws_session(&ctx, "hooked-late", "gone-client");
+        let judged = row_now(&ctx, "hooked-late").expect("row");
+        let mut hooked = judged.clone();
+        hooked.last_tool_at = Some(Utc::now().timestamp_millis());
+        let event = MEvent::from_item(&hooked, MEventType::SET, &Uuid::new_v4().to_string());
+        ctx.apply_event_batch(vec![event])
+            .expect("apply Session SET");
+
+        let mut disconnected_since = HashMap::new();
+        reap_chosen(
+            &ctx,
+            vec![(Arc::from("hooked-late"), judged)],
+            &mut disconnected_since,
+            Utc::now().timestamp_millis(),
+        );
+        assert_eq!(
+            row_now(&ctx, "hooked-late").and_then(|r| r.last_tool_at),
+            hooked.last_tool_at,
+            "a row that changed since the sweep chose it stays, as written"
+        );
+    }
+
+    #[test]
+    fn a_session_unchanged_since_the_sweep_chose_it_is_reaped() {
+        let ctx = setup();
+        set_ws_session(&ctx, "still-dead", "gone-client");
+        let judged = row_now(&ctx, "still-dead").expect("row");
+        reap_chosen(
+            &ctx,
+            vec![(Arc::from("still-dead"), judged)],
+            &mut HashMap::new(),
+            Utc::now().timestamp_millis(),
+        );
+        assert!(row_now(&ctx, "still-dead").is_none());
+    }
+
+    #[test]
+    fn a_session_gone_since_the_sweep_chose_it_is_left_alone() {
+        let ctx = setup();
+        set_ws_session(&ctx, "ended", "gone-client");
+        let judged = row_now(&ctx, "ended").expect("row");
+        crate::sessions::delete(&ctx, "ended").expect("session end");
+        assert!(
+            !crate::sessions::delete_if(&ctx, "ended", |_| true).expect("no error"),
+            "nothing to delete"
+        );
+        reap_chosen(
+            &ctx,
+            vec![(Arc::from("ended"), judged)],
+            &mut HashMap::new(),
+            Utc::now().timestamp_millis(),
+        );
+        assert!(row_now(&ctx, "ended").is_none());
     }
 
     #[test]
