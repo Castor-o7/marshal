@@ -602,7 +602,8 @@ fn sweep_once(
     crate::succession::observe(&rows, &live_client_ids, now_ms);
     crate::succession::observe_bridges(&bridged_sessions(ctx, now_ms), now_ms);
     let held = held_waits(ctx, now_ms);
-    let mut to_delete: Vec<Arc<str>> = Vec::new();
+    // Each with the row as this sweep judged it (MAR-140).
+    let mut to_delete: Vec<(Arc<str>, Session)> = Vec::new();
     let mut still_disconnected: HashSet<Arc<str>> = HashSet::new();
 
     for (id, item) in session_store.entries().materialize().get() {
@@ -648,7 +649,7 @@ fn sweep_once(
                 .max()
                 .unwrap_or(0);
                 if now_ms.saturating_sub(last_signal_ms) >= limit.as_millis() as i64 {
-                    to_delete.push(id);
+                    to_delete.push((id, session));
                 }
             }
             // WS shim session bound to a live client: healthy.
@@ -691,7 +692,7 @@ fn sweep_once(
                                 );
                             }
                         }
-                        None => to_delete.push(id),
+                        None => to_delete.push((id, session)),
                     }
                 }
             }
@@ -704,26 +705,46 @@ fn sweep_once(
     KEPT_LOGGED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .retain(|id| still_disconnected.contains(id) && !to_delete.contains(id));
+        .retain(|id| still_disconnected.contains(id) && !to_delete.iter().any(|(d, _)| d == id));
 
-    for id in to_delete {
-        log::info!("[cleanup] DELing abandoned session {}", id);
-        if drop_session(ctx, &id, now_ms) {
-            disconnected_since.remove(&id);
-        }
-    }
+    reap_chosen(ctx, to_delete, disconnected_since, now_ms);
     sweep_revoked(ctx, now_ms);
 }
 
-/// DEL a session and what goes with it: its binding, its offers, and (through
-/// succession and the membership sweep) its rooms. Its stored mail stays. The
-/// one way the sweeper removes a session. False if the DEL failed.
-fn drop_session(ctx: &MykoServerContext, id: &str, now_ms: i64) -> bool {
-    // Under the Session write lock, so no setter writes the row back (MAR-136).
-    if let Err(e) = crate::sessions::delete(ctx, id) {
-        log::warn!("[cleanup] del session {} failed: {}", id, e);
-        return false;
+/// Reap the sessions a sweep chose, each only if its row is still the one the
+/// sweep judged (MAR-140): a hook, a setter or a re-registration that landed
+/// between the choice and the delete means it's alive, so it stays, and the
+/// next sweep judges it afresh. The check and the delete are one step under
+/// the Session write lock, so nothing can land between them.
+fn reap_chosen(
+    ctx: &MykoServerContext,
+    chosen: Vec<(Arc<str>, Session)>,
+    disconnected_since: &mut HashMap<Arc<str>, Instant>,
+    now_ms: i64,
+) {
+    for (id, judged) in chosen {
+        match crate::sessions::delete_if(ctx, &id, |row| *row == judged) {
+            Ok(true) => log::info!("[cleanup] DELed abandoned session {}", id),
+            Ok(false) => {
+                log::info!(
+                    "[cleanup] not reaping session {id}: it changed (or went) since this sweep chose it"
+                );
+                continue;
+            }
+            Err(e) => {
+                log::warn!("[cleanup] del session {} failed: {}", id, e);
+                continue;
+            }
+        }
+        disconnected_since.remove(&id);
+        after_drop(ctx, &id, now_ms);
     }
+}
+
+/// What goes with a session the sweeper deleted: its binding and its offers,
+/// and (through succession and the membership sweep) its rooms. Its stored
+/// mail stays.
+fn after_drop(ctx: &MykoServerContext, id: &str, now_ms: i64) {
     // Seen go now, not on the next tick's observation, so this tick's
     // membership sweep already knows it may be taken over (MAR-19).
     crate::succession::record_removed(id, now_ms);
@@ -732,7 +753,6 @@ fn drop_session(ctx: &MykoServerContext, id: &str, now_ms: i64) -> bool {
     // marked read, so it's unread for the session if it comes back, or,
     // by MAR-42, for its successor.
     drop_offers_of(ctx, id);
-    true
 }
 
 /// Drop at once the sessions of a machine that has been unpaired (MAR-138).
@@ -751,26 +771,24 @@ fn sweep_revoked(ctx: &MykoServerContext, now_ms: i64) {
     let Ok(paired) = store.names() else {
         return;
     };
-    let present = ctx
-        .registry
-        .get(Session::ENTITY_NAME_STATIC)
-        .map(|sessions| {
-            sessions
-                .entries()
-                .materialize()
-                .get()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect::<HashSet<Arc<str>>>()
-        });
     for (id, machine) in crate::auth::session_binding::held_by_unpaired(&paired) {
-        if present.as_ref().is_some_and(|p| p.contains(&id)) {
-            log::info!(
-                "[cleanup] dropped session {id}: its machine {machine}'s pairing was revoked"
-            );
-            drop_session(ctx, &id, now_ms);
-        } else {
-            crate::auth::session_binding::release(&id);
+        // Checked again under the Session write lock (MAR-140): paired again
+        // since the read above, the machine keeps its sessions.
+        let still_revoked = |_: &Session| store.names().is_ok_and(|now| !now.contains(&machine));
+        match crate::sessions::delete_if(ctx, &id, still_revoked) {
+            Ok(true) => {
+                log::info!(
+                    "[cleanup] dropped session {id}: its machine {machine}'s pairing was revoked"
+                );
+                after_drop(ctx, &id, now_ms);
+            }
+            // Gone already: forget who held it. Paired again: it stays bound.
+            Ok(false) => {
+                if !store.names().is_ok_and(|now| now.contains(&machine)) {
+                    crate::auth::session_binding::release(&id);
+                }
+            }
+            Err(e) => log::warn!("[cleanup] drop session {id} of revoked {machine} failed: {e}"),
         }
     }
 }
@@ -1276,6 +1294,78 @@ mod tests {
         set_ws_session(&ctx, "logged-once", "other-client");
         sweep_once(&ctx, &mut disconnected_since, &grace());
         assert!(!KEPT_LOGGED.lock().unwrap().contains("logged-once"));
+    }
+
+    /// `id`'s row as the store holds it now.
+    fn row_now(ctx: &MykoServerContext, id: &str) -> Option<Session> {
+        ctx.registry
+            .get(Session::ENTITY_NAME_STATIC)?
+            .entries()
+            .materialize()
+            .get()
+            .into_iter()
+            .filter_map(|(_, item)| downcast_item::<Session>(&item))
+            .find(|s| s.id.0.as_ref() == id)
+    }
+
+    #[test]
+    fn a_session_written_after_the_sweep_chose_it_is_not_reaped() {
+        // MAR-140: the sweep judged it dead, then a hook landed (as
+        // `/hook/post-tool-use` writes last_tool_at) before the delete.
+        let ctx = setup();
+        set_ws_session(&ctx, "hooked-late", "gone-client");
+        let judged = row_now(&ctx, "hooked-late").expect("row");
+        let mut hooked = judged.clone();
+        hooked.last_tool_at = Some(Utc::now().timestamp_millis());
+        let event = MEvent::from_item(&hooked, MEventType::SET, &Uuid::new_v4().to_string());
+        ctx.apply_event_batch(vec![event])
+            .expect("apply Session SET");
+
+        let mut disconnected_since = HashMap::new();
+        reap_chosen(
+            &ctx,
+            vec![(Arc::from("hooked-late"), judged)],
+            &mut disconnected_since,
+            Utc::now().timestamp_millis(),
+        );
+        assert_eq!(
+            row_now(&ctx, "hooked-late").and_then(|r| r.last_tool_at),
+            hooked.last_tool_at,
+            "a row that changed since the sweep chose it stays, as written"
+        );
+    }
+
+    #[test]
+    fn a_session_unchanged_since_the_sweep_chose_it_is_reaped() {
+        let ctx = setup();
+        set_ws_session(&ctx, "still-dead", "gone-client");
+        let judged = row_now(&ctx, "still-dead").expect("row");
+        reap_chosen(
+            &ctx,
+            vec![(Arc::from("still-dead"), judged)],
+            &mut HashMap::new(),
+            Utc::now().timestamp_millis(),
+        );
+        assert!(row_now(&ctx, "still-dead").is_none());
+    }
+
+    #[test]
+    fn a_session_gone_since_the_sweep_chose_it_is_left_alone() {
+        let ctx = setup();
+        set_ws_session(&ctx, "ended", "gone-client");
+        let judged = row_now(&ctx, "ended").expect("row");
+        crate::sessions::delete(&ctx, "ended").expect("session end");
+        assert!(
+            !crate::sessions::delete_if(&ctx, "ended", |_| true).expect("no error"),
+            "nothing to delete"
+        );
+        reap_chosen(
+            &ctx,
+            vec![(Arc::from("ended"), judged)],
+            &mut HashMap::new(),
+            Utc::now().timestamp_millis(),
+        );
+        assert!(row_now(&ctx, "ended").is_none());
     }
 
     #[test]

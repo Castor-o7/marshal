@@ -869,3 +869,9 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   so, and that after a daemon restart (holders unknown, MAR-83) a revoke waits for the grace; with a unit test of
   the lookup and a test against the built daemon (revoke drops at once, the host's look-alike stays, and the
   machine paired again is offered its mail on its first hook) that fails without the sweep.
+- [x] **MAR-140: The sweeper reaps a session only if its row is unchanged since it chose it.** The sweeper
+  chose its dead sessions from one read of the store and deleted them after, without looking again, so a
+  hook, setter or re-registration landing in between was reaped anyway (soaring-oasis's read of MAR-136;
+  the registration self-check put it back within seconds). `sessions::delete_if` re-reads the row under
+  the Session write lock and deletes only if it's the row the sweep judged; otherwise it stays, and the
+  next sweep judges it afresh ("not reaping session … it changed").
