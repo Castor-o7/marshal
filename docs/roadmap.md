@@ -760,3 +760,13 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   registers (`shim_version`, `shim_commit`); both rosters show `shim: {version, commit}`, each `unknown` when not
   declared (an old shim, a hook-only session), never taken for current; a re-registration by an old shim clears
   them; with tests.
+- [ ] **MAR-122: A remote machine's hooks go through the WebSocket port.** From the Marshal-vs-Muster
+  review (0xF findings, 12-17; Josh approved): Muster's gate served the hooks on its one public port, and
+  Marshal needs 6156 open too, which a1 can't always reach. Done when: the front on 6155 (plain and TLS)
+  forwards `/hook/*` and `/pair` to the hook listener unchanged, past the same `Origin` rule, writing no
+  line per hook request (MAR-112); the shim posts hooks to the daemon address's own port, and for the
+  default port only, when nothing there serves hooks (no connection, or a 404 from an older front), to
+  6156, never sending a request twice; a pair code names the daemon's port for hooks unless `--hooks`
+  says otherwise; 6156 keeps working for older shims and loopback; with a test against the built daemon
+  where a client given only the WebSocket address registers, waits and is woken. Also closes MAR-115: an
+  address on another port has its hooks posted there or nowhere, never to a live `:6156`.
