@@ -760,3 +760,16 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   registers (`shim_version`, `shim_commit`); both rosters show `shim: {version, commit}`, each `unknown` when not
   declared (an old shim, a hook-only session), never taken for current; a re-registration by an old shim clears
   them; with tests.
+- [ ] **MAR-124: A retried send is never refused by the rate limit.** From chipper-chipmunk's delivery review
+  (candidate 9). `rate::take` ran before the idempotency lookup, so under configured allowances (MAR-88) a retry of
+  a send already stored could be refused, and the sender couldn't tell the first had landed. Done when: the lookup
+  runs first, so a retry is answered as the stored send and spends nothing; with a test at a 1/1 allowance that
+  fails on the old order.
+- [ ] **MAR-125: The shim's self-check sees a registration lost to a gone connection.** From the same review
+  (candidate 5, corrected: myko never tells a client its own connection's id, so the shim can't compare with it).
+  After a daemon restart every row replays with its old `client_id`, so a registration lost on reconnect looked
+  intact until the reap: 60 s locally, 20 min for a remote host (MAR-109). Done when: the shim watches the daemon's
+  live connections (`GetAllClients`, which the daemon doesn't persist) and counts its row registered only while its
+  binding is one of them, both in the 5 s self-check (which then registers again within ~10 s) and in the
+  hold-until-registered before a write; an unread list falls back to the old test; with an end-to-end test against
+  the real daemon and shim that fails on the old check.
