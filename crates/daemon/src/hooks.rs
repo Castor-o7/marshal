@@ -81,6 +81,8 @@ pub fn offered_ids(ctx: &Arc<MykoServerContext>, sid: &str) -> Vec<MessageId> {
     ids
 }
 const AUTO_INBOX_MIN_BODY_CHARS: usize = 256;
+/// The most messages one inbox block offers, oldest first (MAR-148).
+const INBOX_BATCH: usize = 20;
 /// Room for the message lines of one inbox block, in UTF-16 units (how
 /// Claude Code measures). Claude injects hook context whole only up to
 /// 10,000 characters and swaps anything longer for a file path and a short
@@ -981,7 +983,7 @@ pub use marshal_entities::ROOM_MAIL_WINDOW_MS;
 
 /// `direct` (the unread direct mail) with `sid`'s unread room broadcasts sent
 /// since `since` added (MAR-108; [`marshal_entities::room_mail_since`] since
-/// MAR-134), newest first, at most 20,
+/// MAR-134), oldest first in send order (MAR-148), the whole unread queue,
 /// except `everyone`'s, which stay ambient ([`marshal_entities::room_wakes`]). A
 /// broadcast `sid` sent itself is addressed to its own room too, and nobody
 /// reads it, so it's acked here, silently, and never shown.
@@ -999,7 +1001,7 @@ fn with_room_mail(
         sent: false,
         unread: true,
         since: Some(since),
-        limit: Some(20),
+        limit: Some(marshal_entities::MAX_LIMIT),
         as_session: Some(sid.clone()),
     };
     let Ok(rooms) = read.execute(cmd_ctx.clone()) else {
@@ -1033,8 +1035,9 @@ fn with_room_mail(
             direct.push(m);
         }
     }
-    direct.sort_by_key(|m| std::cmp::Reverse(m.sent_at));
-    direct.truncate(20);
+    direct.sort_by(|a, b| {
+        (a.sent_at, a.message_id.0.as_ref()).cmp(&(b.sent_at, b.message_id.0.as_ref()))
+    });
     direct
 }
 
@@ -1104,14 +1107,32 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
         sent: false,
         unread: true,
         since: None,
-        limit: Some(20),
+        limit: Some(marshal_entities::MAX_LIMIT),
         as_session: Some(sid_typed.clone()),
     };
     let result = match read.execute(cmd_ctx.clone()) {
         Ok(r) => r,
         Err(_) => return (String::new(), Vec::new()),
     };
-    let messages = with_room_mail(cmd_ctx, &sid_typed, room_since, result.messages);
+    // MAR-148: the unread queue, oldest first. Mail this session holds a
+    // lease on, or was offered and hasn't confirmed (MAR-82), is out of the
+    // way first, so twenty old offers can't hide what came after them; then
+    // the oldest twenty are this block's candidates.
+    let offered = standing_offers(cmd_ctx, &sid_typed);
+    let now = Instant::now();
+    let mut messages: Vec<MessageView> =
+        with_room_mail(cmd_ctx, &sid_typed, room_since, result.messages)
+            .into_iter()
+            .filter(|m| {
+                !leases
+                    .0
+                    .get(&(sid_typed.clone(), m.message_id.clone()))
+                    .is_some_and(|until| *until > now)
+                    && !offered.contains(&m.message_id)
+            })
+            .collect();
+    let waiting = messages.len();
+    messages.truncate(INBOX_BATCH);
     if messages.is_empty() {
         drop(leases);
         note_heard(cmd_ctx, &sid_typed, read_at, heard, false);
@@ -1188,21 +1209,11 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
         .chain(agent.iter().map(|m| (*m, false)))
         .map(|(m, is_human)| (m, is_human, render_line(m)))
         .collect();
-    let offered = standing_offers(cmd_ctx, &sid_typed);
-    let now = Instant::now();
     let mut lines_budget = lines_limit;
     let mut selected_ids = Vec::new();
     let mut shown_human = Vec::new();
     let mut shown_agent = Vec::new();
     for (m, is_human, line) in prepared {
-        if leases
-            .0
-            .get(&(sid_typed.clone(), m.message_id.clone()))
-            .is_some_and(|until| *until > now)
-            || offered.contains(&m.message_id)
-        {
-            continue;
-        }
         let units = utf16_len(&line);
         if units > lines_budget && !selected_ids.is_empty() {
             break;
@@ -1247,10 +1258,8 @@ fn surface_unread(cmd_ctx: &CommandContext, sid: &str) -> (String, Vec<MessageId
     let shown = shown_human.len() + shown_agent.len();
 
     let mut out = String::new();
-    let remaining = result
-        .total_matched
-        .saturating_sub(shown as u32)
-        .saturating_sub(offered.len() as u32);
+    // What's still waiting after this block: unread, not leased, not offered.
+    let remaining = u32::try_from(waiting.saturating_sub(shown)).unwrap_or(u32::MAX);
     // The ids, so the session's later hooks can find this block in its
     // transcript and confirm the model has it (MAR-82).
     let named: Vec<&str> = shown_human

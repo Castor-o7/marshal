@@ -967,6 +967,16 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   machine, IPv6 with the v6 peer in the journal, a Postgres-backed restart keeping pairings, sessions and mail),
   that the restart run showed MAR-83's gap happening, and what's still not run (macOS, Windows TLS and pairing,
   a real Claude Code, on Murph with a real paired machine).
+- [ ] **MAR-148: The inbox reads oldest first, in send order.** From rugged-gull's 0xF finding M4: a burst of 25 came
+  back newest first and shuffled within a millisecond, the oldest five last. Josh meant "the inbox acted as a queue"
+  under Muster. Done when:
+  - an unread read (`ReadMessages { unread: true }`, the hook inbox, the plugins' pulls) is oldest first by
+    `(sent_at, id)`, and its `limit` keeps the oldest; other reads stay newest first, with the same tie-break;
+  - the hook inbox drops leased and offered (MAR-82) mail before taking its 20, so old offers can't hide newer mail;
+  - its `remaining` counts what's still waiting.
+
+  Tested by `hook_inbox_order`: a 25-message burst reads 1–20 then 21–25, twenty standing offers don't hide 21–25,
+  and a history read stays newest first. All three fail on the old code.
 - [ ] **MAR-150: Session.agent_pid, the agent's own pid beside the shim's.** From the 0xF triage (D18; chipper-chipmunk
   finding 7): `pid` is the shim's, a leaf, so a consumer measuring the agent's effort read the wrong process. Done when:
   the shim declares its parent's pid as `agent_pid` when it registers; both rosters show it, "unknown" for a shim from
@@ -981,3 +991,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   the HEAD file, each tick, no `git` spawned); the HEAD watcher reads where the agent is now; a session leaves `project:`
   rooms other than its current project's, and all of them outside a repository; and the membership sweep takes live
   sessions out of such rooms they joined before.
+- [ ] **MAR-154: pairing_e2e's flood test doesn't depend on how fast a loaded machine sends three tells.** Red on
+  local/check and on main under a full workspace run (jade-blenny hit it too). An allowance is `<burst>/<per
+  minute>`, refilling one send every 60/per_minute seconds, so the old `2/60` gave one back every second: the test
+  held only while three `tell` processes, one after another, started and sent inside about a second, and on a loaded
+  machine the third went through. (The first diagnosis, a 30 s refill, misread the format.) Done when: the refill is the longest an allowance allows (`2/1`, 60 s), the three tells start together so
+  only the spread of their arrivals has to fit in it, exactly one of the three is refused (whichever it is) with its
+  reason, and a run that took longer than the refill says so instead of claiming the limit failed.
