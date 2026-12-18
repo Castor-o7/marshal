@@ -735,6 +735,11 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   answer is TLS and pairing (`--tls`), so it waits until that is scheduled (B5/B6). Done when: decided
   with the operator, either Murph runs `--tls` with its machines paired, or plain mode's hook listener
   refuses registrations from outside an allow list, with a test of each refusal.
+- [x] **MAR-127: The hook listener logs each new session it registers.** The first step toward MAR-116:
+  log, don't refuse. A hook request that creates a session row leaves one line with its peer address
+  and what it declared (operator, host, harness, cwd, route, and the pairing name under `--tls`), 20 lines
+  per peer a minute and then a count, on MAR-113's limiter. Refusing hooks with no WebSocket session from their peer
+  would refuse real first registrations, since SessionStart registers before the MCP shim binds.
 - [ ] **MAR-106: Later: The roster's liveness fields say what they measure.** From the 0xF triage (item 18;
   chipper-chipmunk finding 7): `last_activity_at`'s doc claimed periodic heartbeats, which don't exist, and a
   consumer measuring effort from `last_tool` or `pid` reads the shim. Done when: the docs on `Session.pid`,
