@@ -149,7 +149,12 @@ pub async fn serve(
             Some(limits) => match limits.try_acquire(peer.ip()) {
                 Some(guard) => Some(guard),
                 None => {
-                    log::debug!("[tls] refused a connection from {peer}: over a connection cap");
+                    crate::conn_log::refused(
+                        listener_name(gate),
+                        crate::conn_log::Kind::Cap,
+                        peer,
+                        "over a connection cap",
+                    );
                     continue;
                 }
             },
@@ -173,9 +178,24 @@ async fn forward(
     gate: bool,
 ) -> io::Result<()> {
     let _ = tcp.set_nodelay(true);
-    let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))
+        .and_then(|done| done);
+    let mut tls = match handshake {
+        Ok(tls) => tls,
+        Err(e) => {
+            // MAR-112: a peer that can't complete the handshake (a wrong pin,
+            // a plain request, a scan) is a refusal the journal should hold.
+            crate::conn_log::refused(
+                listener_name(gate),
+                crate::conn_log::Kind::Handshake,
+                peer,
+                &format!("a TLS handshake that failed ({e})"),
+            );
+            return Err(e);
+        }
+    };
     if gate {
         return crate::front::gate_and_forward(tls, peer, upstream).await;
     }
@@ -183,6 +203,12 @@ async fn forward(
     let _ = inner.set_nodelay(true);
     tokio::io::copy_bidirectional(&mut tls, &mut inner).await?;
     Ok(())
+}
+
+/// The name a refusal's journal line gives the listener: `front` for
+/// myko's port, `hook` for the hook port.
+fn listener_name(gate: bool) -> &'static str {
+    if gate { "front" } else { "hook" }
 }
 
 /// Refuse an internal address that isn't loopback: behind TLS or the front, the plain

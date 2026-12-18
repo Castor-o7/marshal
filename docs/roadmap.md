@@ -702,3 +702,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   agent sends the shim and Marshal's own tools only, and that `pid` is the shim's. The rest of findings 7 and 8
   (an `agent_pid`, `project` and `git_branch` from the agent's live cwd, an age on `current_task`) are entity
   changes, left for their own stories.
+- [ ] **MAR-112: The journal says who connected to myko's port.** From an audit gap (lucid-stag, 12-17): a
+  device that wasn't ours held an address Murph's firewall let through to 6155 and 6156 for some hours, and
+  since MAR-100 quieted myko's connection lines nothing said whether it connected. Done when: the front logs
+  each accepted WebSocket (peer, `Origin` verdict, a number), the session once one registers on it, its close
+  when it named a session or lasted a minute, and each refusal with its reason (front, myko or TLS), at info
+  (an `Origin` refusal at warn) under the default filter; refusals limited per peer and kind; no line per
+  message, so MAR-100's quiet holds; with tests of the accepted and refused paths against the built daemon.

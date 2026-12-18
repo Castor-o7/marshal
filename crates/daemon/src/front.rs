@@ -284,34 +284,78 @@ async fn read_head<S: AsyncRead + Unpin>(
 }
 
 /// Check one connection's request head and, if it passes, forward the
-/// connection to myko at `upstream`; otherwise answer and close.
+/// connection to myko at `upstream`; otherwise answer and close. Each
+/// connection gets a journal line either way ([`crate::conn_log`], MAR-112).
 pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
     mut client: S,
     peer: SocketAddr,
     upstream: SocketAddr,
 ) -> std::io::Result<()> {
+    use crate::conn_log::Kind;
+    use crate::conn_log::{self, origin_verdict};
     let paths = paths();
     let ws_path = paths.public_ws.as_str();
-    let Some((buf, end)) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no request head"))??
-    else {
-        return Ok(());
+    let (buf, end) = match tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client)).await {
+        Ok(Ok(Some(head))) => head,
+        Ok(Ok(None)) => {
+            conn_log::refused(
+                "front",
+                Kind::Closed,
+                peer,
+                "it closed before sending a request",
+            );
+            return Ok(());
+        }
+        Ok(Err(e)) => {
+            conn_log::refused(
+                "front",
+                Kind::NoRequest,
+                peer,
+                &format!("an unreadable request ({e})"),
+            );
+            return Err(e);
+        }
+        Err(_) => {
+            conn_log::refused(
+                "front",
+                Kind::NoRequest,
+                peer,
+                &format!("no request within {} s", HEAD_TIMEOUT.as_secs()),
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no request head",
+            ));
+        }
     };
     let text = String::from_utf8_lossy(&buf[..end]);
     let head = Head::parse(&text);
+    let origin = head.header("origin");
     if let Err(refusal) = check_myko(&head, ws_path, allowed_origins()) {
         match refusal {
-            Refusal::Origin => log::warn!(
-                "[front] refused {} {} from {peer}: Origin {:?} isn't allowed (MARSHAL_ALLOWED_ORIGINS)",
-                head.method,
-                head.path(),
-                head.header("origin").unwrap_or("")
+            Refusal::Origin => conn_log::refused(
+                "front",
+                Kind::Origin,
+                peer,
+                &format!(
+                    "{} {} with Origin {:?}, not on MARSHAL_ALLOWED_ORIGINS",
+                    head.method,
+                    head.path(),
+                    head.headers_named("origin")
+                        .find(|o| !origin_allowed(Some(o), allowed_origins()))
+                        .unwrap_or("")
+                ),
             ),
-            Refusal::NotServed => log::info!(
-                "[front] refused {} {} from {peer}: only the WebSocket on {ws_path} is served",
-                head.method,
-                head.path()
+            Refusal::NotServed => conn_log::refused(
+                "front",
+                Kind::NotServed,
+                peer,
+                &format!(
+                    "{} {} ({}): only the WebSocket on {ws_path} is served",
+                    head.method,
+                    head.path(),
+                    origin_verdict(origin)
+                ),
             ),
         }
         let (code, reason) = refusal.status();
@@ -321,13 +365,71 @@ pub async fn gate_and_forward<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = client.shutdown().await;
         return Ok(());
     }
-    let mut inner = TcpStream::connect(upstream).await?;
+    // myko's answer decides which line this is: 101 is an accepted WebSocket;
+    // anything else (401 for a token it doesn't know, under auth) a refusal.
+    let what = format!(
+        "{} {} ({})",
+        head.method,
+        head.path(),
+        origin_verdict(origin)
+    );
+    let mut inner = match TcpStream::connect(upstream).await {
+        Ok(inner) => inner,
+        Err(e) => {
+            conn_log::refused(
+                "front",
+                Kind::Upstream,
+                peer,
+                &format!("{what}: myko couldn't be reached ({e})"),
+            );
+            return Err(e);
+        }
+    };
     let _ = inner.set_nodelay(true);
     inner
         .write_all(&rewrite_target(&buf, ws_path, &paths.inner_ws))
         .await?;
+    let answer = match tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut inner)).await {
+        Ok(Ok(Some(answer))) => answer,
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+            conn_log::refused(
+                "front",
+                Kind::Upstream,
+                peer,
+                &format!("{what}: myko didn't answer"),
+            );
+            let _ = client.shutdown().await;
+            return Ok(());
+        }
+    };
+    let (reply, reply_end) = answer;
+    client.write_all(&reply).await?;
+    let status = response_status(&reply[..reply_end]);
+    let _accepted = if status == Some(101) {
+        Some(conn_log::accepted(peer, origin, inner.local_addr()?))
+    } else {
+        let status = status.map_or_else(|| "no status".to_string(), |s| s.to_string());
+        conn_log::refused(
+            "front",
+            Kind::Upstream,
+            peer,
+            &format!("{what}: myko answered {status}"),
+        );
+        None
+    };
     tokio::io::copy_bidirectional(&mut client, &mut inner).await?;
     Ok(())
+}
+
+/// The status code on a response head's first line.
+fn response_status(head: &[u8]) -> Option<u16> {
+    let line = head.split(|b| *b == b'\r').next()?;
+    std::str::from_utf8(line)
+        .ok()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 /// Plain mode's front: accept on `listener`, gate each connection, forward to
@@ -375,6 +477,18 @@ mod tests {
         assert_eq!(check_myko(&Head::parse(WS), "/myko", &[]), Ok(()));
         let with_query = WS.replace("/myko ", "/myko?x=1 ");
         assert_eq!(check_myko(&Head::parse(&with_query), "/myko", &[]), Ok(()));
+    }
+
+    #[test]
+    fn myko_s_answer_says_whether_the_connection_was_accepted() {
+        // MAR-112: 101 is an accepted line; anything else, a refusal.
+        assert_eq!(
+            response_status(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket"),
+            Some(101)
+        );
+        assert_eq!(response_status(b"HTTP/1.1 401 Unauthorized"), Some(401));
+        assert_eq!(response_status(b"garbage"), None);
+        assert_eq!(response_status(b""), None);
     }
 
     #[test]

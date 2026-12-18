@@ -10,6 +10,7 @@
 pub mod auth;
 pub mod auto_rooms;
 pub mod cleanup;
+pub mod conn_log;
 pub mod controls;
 pub mod file_persister;
 pub mod front;

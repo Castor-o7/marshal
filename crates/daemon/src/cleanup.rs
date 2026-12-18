@@ -211,6 +211,8 @@ async fn run_sweeper(ctx: MykoServerContext) {
         sweep_memberships(&ctx);
         sweep_rooms(&ctx);
         sweep_wake_watchers(&ctx);
+        // MAR-112: which session each open connection to myko's port carries.
+        crate::conn_log::sweep(&ctx);
         // Prune old messages on the first tick (boot cleanup) and every
         // MESSAGE_SWEEP_EVERY ticks thereafter — not every tick (the scan is
         // O(all messages)).
