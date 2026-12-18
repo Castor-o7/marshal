@@ -740,6 +740,13 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   hook came after the drop and within `KEPT_STALE_AFTER` (10 min) stays, as the same client-bound row
   (not demoted to a pull row as muster did), and is reaped once silent that long. A session a successor
   has taken over is never kept. "Keeping session …" is logged once per drop.
+- [x] **MAR-136: Session writes are serialised.** Every writer of a Session row read the whole row and
+  wrote it all back (myko has no field-level write), and only registration held a lock, so a shim's
+  setter racing a hook's registration or the daemon's stamp lost one's change, and a setter that read
+  a row before a reap or forget wrote it back after. Now one lock, `SESSION_WRITES`, covers
+  `update_session` (the only read-modify-write), registration, and the daemon's reaps, forgets and
+  session ends; Session's eight generated setters are hand-written through it, with the same names and
+  wire shape. Still outside it: myko's generated `DeleteSession(s)` and a client's raw Session event.
 - [ ] **MAR-106: Later: The roster's liveness fields say what they measure.** From the 0xF triage (item 18;
   chipper-chipmunk finding 7): `last_activity_at`'s doc claimed periodic heartbeats, which don't exist, and a
   consumer measuring effort from `last_tool` or `pid` reads the shim. Done when: the docs on `Session.pid`,

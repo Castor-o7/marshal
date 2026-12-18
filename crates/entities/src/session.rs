@@ -225,7 +225,6 @@ pub struct Session {
     /// on checkout/switch (event-driven, not sampled at startup) so peers see
     /// branch changes mid-session, matching the operator's own statusline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[myko_setter]
     pub git_branch: Option<String>,
 
     /// Free-form short status text, settable via the `set_status` command.
@@ -255,7 +254,6 @@ pub struct Session {
     /// agent is doing X"). `None` for harnesses with no such manifest
     /// (Codex) or Claude builds predating it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[myko_setter]
     pub session_name: Option<String>,
 
     /// Live activity / turn-state, from Claude's per-PID manifest `status`:
@@ -267,7 +265,6 @@ pub struct Session {
     /// turn-state in near real time. `None` for harnesses with no such
     /// manifest (Codex) or older Claude builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[myko_setter]
     pub activity: Option<String>,
 
     /// Wall-clock millis when `activity` last changed, so a reader can tell
@@ -278,7 +275,6 @@ pub struct Session {
     /// Pushed by its own setter right after `activity`'s, so the two can
     /// briefly disagree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[myko_setter]
     pub activity_at: Option<i64>,
 
     /// Session kind, from the manifest `kind`: `"interactive"` (a human at a
@@ -302,7 +298,6 @@ pub struct Session {
     /// "did this peer do anything in the last N seconds?". Stale =
     /// candidate for the stuck-session visualization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[myko_setter]
     pub last_activity_at: Option<i64>,
 
     /// Name of the most recent Marshal MCP tool the shim served (e.g.
@@ -313,7 +308,6 @@ pub struct Session {
     /// last called X 3s ago" without leaking message content. Pair
     /// with `last_tool_at` for staleness reasoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[myko_setter]
     pub last_tool: Option<String>,
 
     /// Wall-clock millis when `last_tool` was served. Distinct from
@@ -323,7 +317,6 @@ pub struct Session {
     /// reads resources and never calls a tool has a fresh
     /// `last_activity_at` and a stale `last_tool_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[myko_setter]
     pub last_tool_at: Option<i64>,
 
     /// Which human this session belongs to. Resolved by the shim:
@@ -390,7 +383,6 @@ pub struct Session {
     /// and for harnesses without one. Declared, from the waiter's marker file.
     /// The roster shows such a session's wake as `unreachable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[myko_setter]
     pub waiter_unreachable_since: Option<i64>,
 
     /// When the daemon last considered this session's mail at one of its hooks
@@ -534,21 +526,74 @@ impl myko::command::CommandHandler for SetSessionCurrentTask {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
-        let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
-        let session = sessions
-            .iter()
-            .find(|s| s.id == self.id)
-            .ok_or_else(|| caller_err(&ctx, &format!("Session {} not found", self.id)))?;
         let current_task = self.current_task.as_deref().map(str::to_owned);
         let current_task_at = current_task
             .as_ref()
             .map(|_| chrono::Utc::now().timestamp_millis());
-        ctx.emit_set(&Session {
-            current_task,
-            current_task_at,
-            ..session.as_ref().clone()
-        })
+        let found = update_session(&ctx, &self.id, |row| {
+            Some(Session {
+                current_task,
+                current_task_at,
+                ..row.clone()
+            })
+        })?;
+        if !found {
+            return Err(caller_err(&ctx, &format!("Session {} not found", self.id)));
+        }
+        Ok(())
     }
+}
+
+/// The setters `#[myko_setter]` generated for Session's fields, written out so
+/// they go through [`update_session`] (MAR-136): the same command names, the
+/// same `{id, <field>}` arguments (camelCase, strings as `Arc<str>`), the same
+/// write scope and the same "not found" refusal, so shims and plugins that
+/// send them are unchanged. The generated ones wrote the whole row back
+/// unlocked, and could undo a concurrent registration's change or bring back a
+/// reaped row.
+macro_rules! session_setters {
+    ($($command:ident { $field:ident: $param:ty } => |$value:ident| $assign:expr;)+) => {$(
+        #[doc = concat!("Sets a session's `", stringify!($field), "` (MAR-136).")]
+        #[myko::myko_command]
+        #[myko_scope(Session, write)]
+        pub struct $command {
+            pub id: SessionId,
+            pub $field: $param,
+        }
+
+        impl myko::command::CommandHandler for $command {
+            #[cfg(target_arch = "wasm32")]
+            fn execute(self, _ctx: CommandContext) -> Result<(), CommandError> {
+                unreachable!(concat!(stringify!($command), " is server-only"))
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+                let $value = self.$field;
+                let found = update_session(&ctx, &self.id, |row| {
+                    Some(Session {
+                        $field: $assign,
+                        ..row.clone()
+                    })
+                })?;
+                if !found {
+                    return Err(caller_err(&ctx, &format!("Session {} not found", self.id)));
+                }
+                Ok(())
+            }
+        }
+    )+};
+}
+
+session_setters! {
+    SetSessionGitBranch { git_branch: Option<Arc<str>> } => |v| v.as_ref().map(|s| s.to_string());
+    SetSessionSessionName { session_name: Option<Arc<str>> } => |v| v.as_ref().map(|s| s.to_string());
+    SetSessionActivity { activity: Option<Arc<str>> } => |v| v.as_ref().map(|s| s.to_string());
+    SetSessionActivityAt { activity_at: Option<i64> } => |v| v;
+    SetSessionLastActivityAt { last_activity_at: Option<i64> } => |v| v;
+    SetSessionLastTool { last_tool: Option<Arc<str>> } => |v| v.as_ref().map(|s| s.to_string());
+    SetSessionLastToolAt { last_tool_at: Option<i64> } => |v| v;
+    SetSessionWaiterUnreachableSince { waiter_unreachable_since: Option<i64> } => |v| v;
 }
 
 /// How old a session's status is, in whole seconds as of `now_ms` (MAR-118), or `None` with no
@@ -742,30 +787,57 @@ mod attested_host_tests {
     }
 }
 
-/// Serialises the daemon's read-modify-writes of whole Session rows, so one
-/// can't write back a row another has just changed.
+/// Serialises every write of a Session row in the daemon (MAR-136): each
+/// writer reads the whole row and writes it all back, so two of them at once
+/// (a shim's setter and a hook's registration, say) would lose one's change.
+/// Held only around an in-memory read, the change and its `emit_set`, which
+/// queues the event for the persister and doesn't wait on the database.
 #[cfg(not(target_arch = "wasm32"))]
-static REGISTRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SESSION_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Stamp `id`'s `last_heard_at` with `at` (MAR-134), under the registration
-/// lock so it can't undo a registration's change. Never moves it back, and
+/// Hold [`SESSION_WRITES`]: for a Session write or delete that doesn't go
+/// through [`update_session`] or [`update_registered_session`], such as the
+/// daemon's reaps, forgets and session ends. Don't call those two while
+/// holding it: the lock isn't reentrant.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn lock_session_writes() -> std::sync::MutexGuard<'static, ()> {
+    SESSION_WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The one read-modify-write of an existing Session row (MAR-136): `change`
+/// gets the row as it is and returns it as it should be (`None`: leave it),
+/// under [`SESSION_WRITES`]. `Ok(false)`, writing nothing, when the row is
+/// gone, so a write that lands after a reap or a forget can't bring it back.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn update_session(
+    ctx: &CommandContext,
+    id: &SessionId,
+    change: impl FnOnce(&Session) -> Option<Session>,
+) -> Result<bool, CommandError> {
+    let _guard = lock_session_writes();
+    let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
+    let Some(row) = sessions.iter().find(|s| &s.id == id) else {
+        return Ok(false);
+    };
+    match change(row) {
+        Some(updated) => ctx.emit_set(&updated).map(|()| true),
+        None => Ok(true),
+    }
+}
+
+/// Stamp `id`'s `last_heard_at` with `at` (MAR-134). Never moves it back, and
 /// does nothing for a session with no row.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stamp_last_heard(ctx: &CommandContext, id: &SessionId, at: i64) -> Result<(), CommandError> {
-    let _guard = REGISTRATION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
-    let Some(row) = sessions.iter().find(|s| &s.id == id) else {
-        return Ok(());
-    };
-    if row.last_heard_at.is_some_and(|heard| heard >= at) {
-        return Ok(());
-    }
-    ctx.emit_set(&Session {
-        last_heard_at: Some(at),
-        ..row.as_ref().clone()
+    update_session(ctx, id, |row| {
+        (!row.last_heard_at.is_some_and(|heard| heard >= at)).then(|| Session {
+            last_heard_at: Some(at),
+            ..row.clone()
+        })
     })
+    .map(|_| ())
 }
 
 /// Serialize hook and shim registration because both replace the same Session row.
@@ -775,9 +847,7 @@ pub fn update_registered_session(
     id: &SessionId,
     update: impl FnOnce(Option<&Session>) -> Session,
 ) -> Result<(), CommandError> {
-    let _guard = REGISTRATION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = lock_session_writes();
     let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
     let prior = sessions.iter().find(|s| &s.id == id).map(Arc::as_ref);
     let mut session = update(prior);

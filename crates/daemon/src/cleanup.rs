@@ -708,7 +708,7 @@ fn sweep_once(
 
     for id in to_delete {
         log::info!("[cleanup] DELing abandoned session {}", id);
-        if let Err(e) = ctx.del_by_id(Session::ENTITY_NAME_STATIC, &id) {
+        if let Err(e) = crate::sessions::delete(ctx, &id) {
             log::warn!("[cleanup] del session {} failed: {}", id, e);
             continue;
         }
