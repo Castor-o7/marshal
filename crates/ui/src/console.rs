@@ -81,6 +81,9 @@ impl Console {
             project: Some("marshal".to_string()),
             channels_enabled: Some(false),
             acks_pushes: None,
+            current_task_at: None,
+            shim_version: None,
+            shim_commit: None,
             harness: None,
             identity: None,
         }

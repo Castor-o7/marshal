@@ -10,6 +10,19 @@
 //! 4. serves stdio MCP with a curated tool surface backed by the MykoClient.
 
 mod activity;
+
+/// This shim's version, recorded on its session's row for the roster (MAR-119).
+pub(crate) const SHIM_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The commit this shim was built from, when its build set `MARSHAL_BUILD_COMMIT`
+/// (MAR-119): `MARSHAL_BUILD_COMMIT=$(git rev-parse --short=12 HEAD) cargo build`.
+/// `None` for a build that didn't, so the roster says unknown rather than guess.
+pub(crate) fn shim_commit() -> Option<String> {
+    option_env!("MARSHAL_BUILD_COMMIT")
+        .map(str::trim)
+        .filter(|commit| !commit.is_empty())
+        .map(str::to_owned)
+}
 mod channels;
 mod codex_bridge;
 mod codex_hook;
@@ -478,6 +491,9 @@ async fn serve() -> Result<()> {
         // The drain task below acks each direct push once it is written to
         // Claude, so the daemon can leave it unread until then.
         acks_pushes: (!is_codex).then_some(true),
+        current_task_at: None,
+        shim_version: Some(SHIM_VERSION.to_string()),
+        shim_commit: shim_commit(),
         // MUS-3: the same harness and identity the hooks report, since this
         // SET replaces the row the hooks wrote.
         harness: Some(if is_codex { "codex" } else { "claude" }.to_string()),
@@ -1930,6 +1946,9 @@ mod tests {
                 project: None,
                 channels_enabled: None,
                 acks_pushes: None,
+                current_task_at: None,
+                shim_version: None,
+                shim_commit: None,
                 harness: None,
                 identity: None,
             })

@@ -78,6 +78,9 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            current_task_at: None,
+            shim_version: None,
+            shim_commit: None,
             harness: None,
             identity: None,
         };
@@ -119,6 +122,9 @@ mod tests {
             project: None,
             channels_enabled: None,
             acks_pushes: None,
+            current_task_at: None,
+            shim_version: None,
+            shim_commit: None,
             harness: None,
             identity: None,
         };
@@ -159,6 +165,9 @@ mod tests {
             }),
             channels_enabled: None,
             acks_pushes: None,
+            current_task_at: None,
+            shim_version: None,
+            shim_commit: None,
             harness: None,
             identity: None,
         };
@@ -215,10 +224,20 @@ pub struct Session {
 
     /// Free-form short status text, settable via the `set_status` command.
     /// Surfaces on the roster so peers can see what this session is up to
-    /// without needing a separate task system.
+    /// without needing a separate task system. Set by [`SetSessionCurrentTask`],
+    /// which also stamps `current_task_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[myko_setter]
     pub current_task: Option<String>,
+
+    /// Wall-clock millis, by the daemon's clock, when `current_task` was last
+    /// set, so a reader can tell a fresh status from one left over from hours
+    /// ago (MAR-118, from muster's MUS-113). `None` while no status is set.
+    /// The daemon owns it: [`SetSessionCurrentTask`] stamps it, and a
+    /// registration keeps it while the status is unchanged and stamps it when
+    /// the status is new ([`update_registered_session`]); what a client sends
+    /// for it is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task_at: Option<i64>,
 
     /// Human-facing session name. For Claude Code this is the operator's
     /// `/rename` value (Claude's auto-generated title until they rename),
@@ -345,6 +364,19 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acks_pushes: Option<bool>,
 
+    /// The version of the shim that registered this session (its
+    /// `CARGO_PKG_VERSION`), so a roster shows which sessions run an older
+    /// shim than the daemon (MAR-119). Declared by the shim. `None` for a shim
+    /// from before MAR-119, or a session only the hooks registered: unknown,
+    /// never taken for current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_version: Option<String>,
+
+    /// The commit the shim was built from, when its build said so
+    /// (`MARSHAL_BUILD_COMMIT` at compile time, MAR-119). `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_commit: Option<String>,
+
     /// Which agent harness runs this session: `claude`, `codex`, `pi`,
     /// `opencode` or `prime-agent`. Declared. Part of the identity key a
     /// restarted session is matched on (MUS-3). `None` when unknown, and then
@@ -461,6 +493,78 @@ fn caller_err(ctx: &CommandContext, message: &str) -> CommandError {
     }
 }
 
+/// Sets a session's status, `set_status`'s write, and stamps `current_task_at` with the
+/// daemon's clock (MAR-118, from muster's MUS-113): set now when a status is given, cleared with
+/// it. It replaces the setter `#[myko_setter]` generated, under the same name and fields, so
+/// shims that send it unchanged get the stamp; the daemon's clock, not the client's, dates it.
+#[myko::myko_command]
+pub struct SetSessionCurrentTask {
+    pub id: SessionId,
+    pub current_task: Option<Arc<str>>,
+}
+
+impl myko::command::CommandHandler for SetSessionCurrentTask {
+    #[cfg(target_arch = "wasm32")]
+    fn execute(self, _ctx: CommandContext) -> Result<(), CommandError> {
+        unreachable!("SetSessionCurrentTask is server-only")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
+        let session = sessions
+            .iter()
+            .find(|s| s.id == self.id)
+            .ok_or_else(|| caller_err(&ctx, &format!("Session {} not found", self.id)))?;
+        let current_task = self.current_task.as_deref().map(str::to_owned);
+        let current_task_at = current_task
+            .as_ref()
+            .map(|_| chrono::Utc::now().timestamp_millis());
+        ctx.emit_set(&Session {
+            current_task,
+            current_task_at,
+            ..session.as_ref().clone()
+        })
+    }
+}
+
+/// How old a session's status is, in whole seconds as of `now_ms` (MAR-118), or `None` with no
+/// status or no stamp (a row from before MAR-118). Never negative.
+pub fn status_age_s(session: &Session, now_ms: i64) -> Option<i64> {
+    session.current_task.as_ref()?;
+    session
+        .current_task_at
+        .map(|at| now_ms.saturating_sub(at).max(0) / 1000)
+}
+
+/// What a roster says a session's shim is (MAR-119): the version and commit it declared, each
+/// `"unknown"` when it declared none (a shim from before MAR-119, a build without a commit, or a
+/// session only the hooks registered), so an old shim never reads as current.
+pub fn shim_shown(session: &Session) -> serde_json::Value {
+    let or_unknown = |value: &Option<String>| value.clone().unwrap_or_else(|| "unknown".into());
+    serde_json::json!({
+        "version": or_unknown(&session.shim_version),
+        "commit": or_unknown(&session.shim_commit),
+    })
+}
+
+/// When the status a registration brings was set (MAR-118): the prior row's stamp while the
+/// status is the same one, `now` for a new status, and none without one. A client's own value
+/// is never used, so a shim can't date its status.
+pub fn current_task_stamp(
+    prior: Option<&Session>,
+    current_task: Option<&str>,
+    now_ms: i64,
+) -> Option<i64> {
+    let task = current_task?;
+    match prior {
+        Some(prior) if prior.current_task.as_deref() == Some(task) => {
+            prior.current_task_at.or(Some(now_ms))
+        }
+        _ => Some(now_ms),
+    }
+}
+
 #[myko::myko_command]
 pub struct RegisterSession {
     pub session: Session,
@@ -514,6 +618,76 @@ pub fn attested_host(declared: Option<HostInfo>, machine: Option<&str>) -> Optio
 }
 
 #[cfg(test)]
+mod status_age_tests {
+    use super::*;
+
+    fn with_task(task: Option<&str>, at: Option<i64>) -> Session {
+        Session {
+            id: SessionId(Arc::from("s")),
+            client_id: None,
+            agent_id: None,
+            pid: 0,
+            cwd: String::new(),
+            git_branch: None,
+            current_task: task.map(str::to_owned),
+            session_name: None,
+            activity: None,
+            activity_at: None,
+            kind: None,
+            connected_at: 0,
+            last_activity_at: None,
+            last_tool: None,
+            last_tool_at: None,
+            operator: None,
+            host: None,
+            project: None,
+            channels_enabled: None,
+            acks_pushes: None,
+            current_task_at: at,
+            shim_version: None,
+            shim_commit: None,
+            harness: None,
+            identity: None,
+        }
+    }
+
+    #[test]
+    fn a_registration_s_stamp_is_kept_for_the_same_status_and_new_for_another() {
+        let prior = with_task(Some("a"), Some(1_000));
+        assert_eq!(
+            current_task_stamp(Some(&prior), Some("a"), 9_000),
+            Some(1_000)
+        );
+        assert_eq!(
+            current_task_stamp(Some(&prior), Some("b"), 9_000),
+            Some(9_000)
+        );
+        assert_eq!(current_task_stamp(None, Some("a"), 9_000), Some(9_000));
+        assert_eq!(current_task_stamp(Some(&prior), None, 9_000), None);
+        // A row from before MAR-118 has a status but no stamp: it's dated now.
+        let unstamped = with_task(Some("a"), None);
+        assert_eq!(
+            current_task_stamp(Some(&unstamped), Some("a"), 9_000),
+            Some(9_000)
+        );
+    }
+
+    #[test]
+    fn a_status_s_age_is_whole_seconds_and_never_negative() {
+        assert_eq!(
+            status_age_s(&with_task(Some("a"), Some(1_000)), 62_999),
+            Some(61)
+        );
+        assert_eq!(
+            status_age_s(&with_task(Some("a"), Some(5_000)), 1_000),
+            Some(0)
+        );
+        assert_eq!(status_age_s(&with_task(Some("a"), None), 1_000), None);
+        assert_eq!(status_age_s(&with_task(None, Some(1_000)), 9_000), None);
+    }
+}
+
+#[cfg(test)]
 mod attested_host_tests {
     use super::*;
 
@@ -557,6 +731,11 @@ pub fn update_registered_session(
     let sessions: Vec<Arc<Session>> = ctx.exec_query(GetAllSessions {})?;
     let prior = sessions.iter().find(|s| &s.id == id).map(Arc::as_ref);
     let mut session = update(prior);
+    session.current_task_at = current_task_stamp(
+        prior,
+        session.current_task.as_deref(),
+        chrono::Utc::now().timestamp_millis(),
+    );
     session.agent_id = session
         .agent_id
         .as_deref()
