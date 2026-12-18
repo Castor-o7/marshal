@@ -91,7 +91,8 @@ front, which sees the real peer address (myko sees only the front's loopback add
 - `[front] refused PEER: WHAT` when the front or myko turns one away: an `Origin` not on
   `MARSHAL_ALLOWED_ORIGINS` (a warning), another path, no request, a 401 from myko, a failed TLS
   handshake, a connection cap. `[hook] refused` is the hook port's TLS listener. Refusals are one
-  line per peer address and kind a minute, with a count of the rest.
+  line per peer address and kind a minute, with a count of the rest. Past 4096 refusing addresses
+  in a minute, the others share one line a minute per kind, which says so (MAR-113).
 
 So `journalctl --user -u marshal-daemon | grep 'from 192.0.2.7:'` says whether an address
 connected, when, for how long and as which session.

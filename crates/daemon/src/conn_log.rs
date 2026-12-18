@@ -48,8 +48,11 @@ pub const LONG_LIVED: Duration = Duration::from_secs(60);
 /// Refusals from one peer address get one line per this window.
 const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
 
-/// The most peer addresses the refusal limiter remembers. Past it, it forgets
-/// the ones whose window has ended.
+/// The most (address, listener, kind) keys the refusal limiter holds: a hard
+/// cap (MAR-113). The sweep drops keys whose minute has ended, every 3 s, so
+/// the table holds only the last minute's refusers. Past the cap, a refusal
+/// from an address it doesn't hold shares one allowance per listener and kind
+/// with every other such address: one line a minute among them, which says so.
 const REFUSAL_PEERS: usize = 4096;
 
 /// What an accepted connection said about `Origin`.
@@ -200,88 +203,160 @@ impl Kind {
 /// Log a refusal of a connection from `peer` on `listener` (`front` for
 /// myko's port, `hook` for the hook port's TLS listener). One line per peer
 /// address and [`Kind`] a minute; the next says how many were left out, and so
-/// does [`flush_refusals`] if no next one comes. `what` says what was refused
-/// and why.
+/// does [`flush_refusals`] if no next one comes. Past [`REFUSAL_PEERS`] keys,
+/// addresses the limiter doesn't hold share one line a minute. `what` says
+/// what was refused and why.
 pub fn refused(listener: &'static str, kind: Kind, peer: SocketAddr, what: &str) {
-    if let Some(left_out) = refusal_limiter().admit((peer.ip(), listener, kind), Instant::now()) {
-        let more = match left_out {
-            0 => String::new(),
-            n => format!(
-                " ({n} more like it from {} left out of the log before this)",
-                peer.ip()
-            ),
-        };
-        emit(
-            kind.level(),
-            format!("[{listener}] refused {peer}: {what}{more}"),
-        );
-    }
+    let Some(admit) = refusal_limiter().admit((peer.ip(), listener, kind), Instant::now()) else {
+        return;
+    };
+    let more = match (admit.shared, admit.left_out) {
+        (false, 0) => String::new(),
+        (false, n) => format!(
+            " ({n} more like it from {} left out of the log before this)",
+            peer.ip()
+        ),
+        (true, n) => format!(
+            " (over {REFUSAL_PEERS} refusing addresses this minute: one line a minute for the \
+             rest of this kind; {n} more left out before this)"
+        ),
+    };
+    emit(
+        kind.level(),
+        format!("[{listener}] refused {peer}: {what}{more}"),
+    );
 }
 
 /// Log the refusals the limiter left out whose minute has ended with no line
 /// to carry their count. Called on each cleanup sweep.
 pub fn flush_refusals() {
-    for ((ip, listener, kind), n) in refusal_limiter().expired(Instant::now()) {
-        emit(
-            kind.level(),
-            format!("[{listener}] refused {n} more from {ip} ({kind:?}), left out of the log"),
-        );
+    for (key, n) in refusal_limiter().expired(Instant::now()) {
+        let line = match key {
+            Bucket::Peer((ip, listener, kind)) => (
+                kind,
+                format!("[{listener}] refused {n} more from {ip} ({kind:?}), left out of the log"),
+            ),
+            Bucket::Shared(listener, kind) => (
+                kind,
+                format!(
+                    "[{listener}] refused {n} more from other addresses ({kind:?}), left out of \
+                     the log: over {REFUSAL_PEERS} refusing addresses"
+                ),
+            ),
+        };
+        emit(line.0.level(), line.1);
     }
 }
 
 fn refusal_limiter() -> &'static Limiter {
     static LIMITER: OnceLock<Limiter> = OnceLock::new();
-    LIMITER.get_or_init(Limiter::default)
+    LIMITER.get_or_init(|| Limiter::new(REFUSAL_PEERS))
 }
 
 type Key = (IpAddr, &'static str, Kind);
 
-/// One line per key per [`REFUSAL_WINDOW`].
-#[derive(Default)]
+/// What a refusal's count is kept under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Bucket {
+    Peer(Key),
+    /// Every address past the cap, per listener and kind.
+    Shared(&'static str, Kind),
+}
+
+/// A refusal to log: how many were left out before it, and whether it's the
+/// shared line past the cap.
+#[derive(Debug, PartialEq, Eq)]
+struct Admit {
+    left_out: u64,
+    shared: bool,
+}
+
+/// One line per key per [`REFUSAL_WINDOW`], for at most `cap` keys.
 struct Limiter {
-    peers: Mutex<HashMap<Key, (Instant, u64)>>,
+    cap: usize,
+    state: Mutex<LimiterState>,
+}
+
+#[derive(Default)]
+struct LimiterState {
+    peers: HashMap<Key, (Instant, u64)>,
+    /// At most one entry per listener and kind, so a handful.
+    shared: HashMap<(&'static str, Kind), (Instant, u64)>,
+}
+
+/// The window rule on one entry: `Some(n)` logs and says `n` were left out.
+fn window(entry: &mut (Instant, u64), now: Instant) -> Option<u64> {
+    let (since, left_out) = entry;
+    if now.duration_since(*since) < REFUSAL_WINDOW {
+        *left_out += 1;
+        None
+    } else {
+        *since = now;
+        Some(std::mem::take(left_out))
+    }
 }
 
 impl Limiter {
-    /// `Some(n)`: log this refusal, and say `n` were left out since the last
-    /// one logged. `None`: leave it out.
-    fn admit(&self, key: Key, now: Instant) -> Option<u64> {
-        let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
-        if peers.len() >= REFUSAL_PEERS {
-            // Only those with nothing left to report, so no count is lost.
-            peers.retain(|_, (since, n)| *n > 0 || now.duration_since(*since) < REFUSAL_WINDOW);
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            state: Mutex::default(),
         }
-        match peers.get_mut(&key) {
-            Some((since, left_out)) if now.duration_since(*since) < REFUSAL_WINDOW => {
-                *left_out += 1;
-                None
-            }
-            Some((since, left_out)) => {
-                let n = std::mem::take(left_out);
-                *since = now;
-                Some(n)
-            }
+    }
+
+    /// `Some`: log this refusal. `None`: leave it out. Constant time: a full
+    /// table is never scanned here, only by [`Limiter::expired`].
+    fn admit(&self, key: Key, now: Instant) -> Option<Admit> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = state.peers.get_mut(&key) {
+            return window(entry, now).map(|left_out| Admit {
+                left_out,
+                shared: false,
+            });
+        }
+        if state.peers.len() < self.cap {
+            state.peers.insert(key, (now, 0));
+            return Some(Admit {
+                left_out: 0,
+                shared: false,
+            });
+        }
+        let (_, listener, kind) = key;
+        match state.shared.get_mut(&(listener, kind)) {
+            Some(entry) => window(entry, now).map(|left_out| Admit {
+                left_out,
+                shared: true,
+            }),
             None => {
-                peers.insert(key, (now, 0));
-                Some(0)
+                state.shared.insert((listener, kind), (now, 0));
+                Some(Admit {
+                    left_out: 0,
+                    shared: true,
+                })
             }
         }
     }
 
     /// Take the counts left out in windows that have ended. Their keys go:
     /// the next refusal from that peer is logged at once.
-    fn expired(&self, now: Instant) -> Vec<(Key, u64)> {
-        let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+    fn expired(&self, now: Instant) -> Vec<(Bucket, u64)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
-        peers.retain(|key, (since, n)| {
+        let mut take = |bucket: Bucket, (since, n): &(Instant, u64)| {
             if now.duration_since(*since) < REFUSAL_WINDOW {
                 return true;
             }
             if *n > 0 {
-                out.push((*key, *n));
+                out.push((bucket, *n));
             }
             false
-        });
+        };
+        state
+            .peers
+            .retain(|key, entry| take(Bucket::Peer(*key), entry));
+        state
+            .shared
+            .retain(|(listener, kind), entry| take(Bucket::Shared(listener, *kind), entry));
         out
     }
 }
@@ -472,23 +547,79 @@ pub(crate) mod tests {
 
     #[test]
     fn refusals_are_limited_per_peer_address_and_count_what_was_left_out() {
-        let limiter = Limiter::default();
+        let limiter = Limiter::new(REFUSAL_PEERS);
+        let logged = |left_out| {
+            Some(Admit {
+                left_out,
+                shared: false,
+            })
+        };
         let a = ("192.0.2.9".parse().unwrap(), "front", Kind::Closed);
         let b = ("192.0.2.10".parse().unwrap(), "front", Kind::Closed);
         let a_origin = (a.0, "front", Kind::Origin);
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
-        assert_eq!(limiter.admit(a, t0), Some(0));
+        assert_eq!(limiter.admit(a, t0), logged(0));
         assert_eq!(limiter.admit(a, at(1)), None);
         assert_eq!(limiter.admit(a, at(2)), None);
         // Another address, or another kind from the same one, has its own.
-        assert_eq!(limiter.admit(b, at(2)), Some(0));
-        assert_eq!(limiter.admit(a_origin, at(2)), Some(0));
-        assert_eq!(limiter.admit(a, t0 + REFUSAL_WINDOW), Some(2));
+        assert_eq!(limiter.admit(b, at(2)), logged(0));
+        assert_eq!(limiter.admit(a_origin, at(2)), logged(0));
+        assert_eq!(limiter.admit(a, t0 + REFUSAL_WINDOW), logged(2));
         assert_eq!(limiter.admit(a, t0 + REFUSAL_WINDOW), None);
         // With no next refusal to carry it, the sweep reports the count.
-        assert_eq!(limiter.expired(t0 + 2 * REFUSAL_WINDOW), vec![(a, 1)]);
-        assert_eq!(limiter.admit(a, t0 + 2 * REFUSAL_WINDOW), Some(0));
+        assert_eq!(
+            limiter.expired(t0 + 2 * REFUSAL_WINDOW),
+            vec![(Bucket::Peer(a), 1)]
+        );
+        assert_eq!(limiter.admit(a, t0 + 2 * REFUSAL_WINDOW), logged(0));
+    }
+
+    #[test]
+    fn past_the_cap_new_addresses_share_one_line_a_minute_and_none_is_lost() {
+        let limiter = Limiter::new(2);
+        let peer = |last: u8| (IpAddr::from([192, 0, 2, last]), "front", Kind::Closed);
+        let shared = |left_out| {
+            Some(Admit {
+                left_out,
+                shared: true,
+            })
+        };
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        assert!(limiter.admit(peer(1), t0).is_some());
+        assert!(limiter.admit(peer(2), t0).is_some());
+        // Full: a third address gets the shared line; a fourth, and the third
+        // again, are left out and counted there. The table doesn't grow.
+        assert_eq!(limiter.admit(peer(3), at(1)), shared(0));
+        assert_eq!(limiter.admit(peer(4), at(2)), None);
+        assert_eq!(limiter.admit(peer(3), at(3)), None);
+        // Another kind past the cap has its own shared allowance.
+        let origin = (IpAddr::from([192, 0, 2, 5]), "front", Kind::Origin);
+        assert_eq!(limiter.admit(origin, at(3)), shared(0));
+        // An address it holds keeps its own allowance.
+        assert_eq!(limiter.admit(peer(1), at(4)), None);
+        {
+            let state = limiter.state.lock().unwrap();
+            assert_eq!(state.peers.len(), 2);
+        }
+        // The sweep reports both counts once the minutes end, and frees room.
+        let mut out = limiter.expired(at(1) + REFUSAL_WINDOW);
+        out.sort_by_key(|(b, _)| format!("{b:?}"));
+        assert_eq!(
+            out,
+            vec![
+                (Bucket::Peer(peer(1)), 1),
+                (Bucket::Shared("front", Kind::Closed), 2),
+            ]
+        );
+        assert_eq!(limiter.state.lock().unwrap().peers.len(), 0);
+        assert!(
+            !limiter
+                .admit(peer(4), at(1) + REFUSAL_WINDOW)
+                .unwrap()
+                .shared
+        );
     }
 
     #[test]

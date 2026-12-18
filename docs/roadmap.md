@@ -718,3 +718,8 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   when it named a session or lasted a minute, and each refusal with its reason (front, myko or TLS), at info
   (an `Origin` refusal at warn) under the default filter; refusals limited per peer and kind; no line per
   message, so MAR-100's quiet holds; with tests of the accepted and refused paths against the built daemon.
+- [ ] **MAR-113: The refusal limiter's cap is a real one.** From lucid-stag's review of MAR-112: past
+  `REFUSAL_PEERS` (4096) keys, the limiter still inserted new keys, and every refusal paid an O(n) `retain` under
+  its mutex. Done when: the table never holds more than the cap; a refusal from an address past it shares one
+  line a minute per listener and kind, which says so, and its count is flushed like the others; `admit` never
+  scans; with a unit test at a small cap.
