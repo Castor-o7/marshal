@@ -929,10 +929,15 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
 - [ ] **Keep accepting the shim's `DeleteSession` until v0.60.2 is gone.** It sends one on exit and on
   id drift; refusing it would leave its row (or an old-id ghost) until the grace. A shim from MAR-143
   on leaves through `LeaveSession` and sends `DeleteSession` only to an older daemon.
-- [ ] **Log a Session write whose principal isn't the row's owner, under pairing.** With pairing on,
-  `SessionBinding` sees the principal on every write, so a refused write to another's row can say who
-  tried, one line per writer per minute through MAR-127's limiter. Tied to turning on TLS and pairing;
-  plain mode can't do it (threat model).
+- [x] **MAR-155: Under pairing, a refused write to a session the principal doesn't hold is logged.**
+  `SessionBinding` sees the principal on every write, so each refusal of a session the caller doesn't
+  hold (a setter, `LeaveSession`, `DeleteSession(s)`, `asSession`, `RegisterSession` of another's id,
+  or a `Message`, `MessageRead`, `RoomMember` or `WakeWatcher` event naming it) is a journal line:
+  who tried, what, on which session, and whether another principal or nobody holds it, without
+  naming the holder (as the hook listener's line doesn't). One line per principal a minute, the next
+  counting those left out, through MAR-147's limiter, kept separately from its raw-event refusals.
+  Plain mode can't do it (threat model). A row whose host gives it to someone else keeps MAR-145's
+  own line.
 - [ ] **MAR-145: Who holds each session survives a daemon restart.** From the 12-18 TLS and pairing rehearsal,
   which showed MAR-83's gap happening: after a restart, before a parked remote session's next hook, a host
   session posing as it was accepted, and the owner's own hook was then refused. lucid-stag made it a blocker for

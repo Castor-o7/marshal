@@ -457,14 +457,14 @@ impl<A: Authorizer> SessionBinding<A> {
         let field = |name: &str| arguments.get(name).and_then(Value::as_str);
         if operation == "RegisterSession" {
             if let Some(id) = arguments.pointer("/session/id").and_then(Value::as_str) {
-                self.table.claim(who, id)?;
+                self.claim_logged(who, id, operation)?;
             }
             return Ok(());
         }
         if (operation.starts_with("SetSession") || operation == "LeaveSession")
             && let Some(id) = field("id")
         {
-            self.table.must_own(who, id)?;
+            self.must_own_logged(who, id, operation)?;
         }
         // MAR-141: myko generates these for Session, and they named no session
         // this checked, so any principal could delete any session. All or
@@ -480,7 +480,7 @@ impl<A: Authorizer> SessionBinding<A> {
                     .unwrap_or_default()
             };
             for id in &ids {
-                self.table.must_own(who, id)?;
+                self.must_own_logged(who, id, operation)?;
             }
             for id in ids {
                 self.table.release(id);
@@ -488,7 +488,7 @@ impl<A: Authorizer> SessionBinding<A> {
             return Ok(());
         }
         if let Some(as_session) = field("asSession") {
-            self.table.must_own(who, as_session)?;
+            self.must_own_logged(who, as_session, operation)?;
         }
         Ok(())
     }
@@ -527,9 +527,47 @@ impl<A: Authorizer> SessionBinding<A> {
             None
         };
         match session {
-            Some(session) => self.table.must_own(who, session),
+            Some(session) => {
+                let what = match change {
+                    EventChange::Set => format!("a {entity_type} SET"),
+                    EventChange::Delete => format!("a {entity_type} DEL"),
+                };
+                self.must_own_logged(who, session, &what)
+            }
             None => Ok(()),
         }
+    }
+
+    /// [`Table::must_own`], and a refusal in the journal (MAR-155).
+    fn must_own_logged(
+        &self,
+        who: Option<&str>,
+        session: &str,
+        what: &str,
+    ) -> Result<(), AuthError> {
+        self.table.must_own(who, session).inspect_err(|_| {
+            let held = self.table.owner_of(session).is_some();
+            if let Some(line) = not_held_line(who, what, session, held, Instant::now()) {
+                warn(line);
+            }
+        })
+    }
+
+    /// [`Table::claim`], and a refusal in the journal when another principal
+    /// holds the id (MAR-155). A row nobody is known to hold that its host
+    /// gives to someone else has its own line already (MAR-145).
+    fn claim_logged(&self, who: Option<&str>, session: &str, what: &str) -> Result<(), AuthError> {
+        self.table.claim(who, session).inspect_err(|_| {
+            let held_by_another = self
+                .table
+                .owner_of(session)
+                .is_some_and(|owner| Some(owner.as_str()) != who);
+            if (held_by_another || who.is_none())
+                && let Some(line) = not_held_line(who, what, session, true, Instant::now())
+            {
+                warn(line);
+            }
+        })
     }
 }
 
@@ -560,12 +598,79 @@ impl<A: Authorizer> Authorizer for SessionBinding<A> {
     }
 }
 
-/// How often a principal's refused raw Session events are logged (MAR-147).
+/// How often one principal's refusals of one kind are logged (MAR-147,
+/// MAR-155).
 const RAW_REFUSAL_WINDOW: Duration = Duration::from_secs(60);
 
 /// Per principal: when its window began and how many were left out since.
-static RAW_REFUSALS: LazyLock<Mutex<HashMap<String, (Instant, u64)>>> =
-    LazyLock::new(Default::default);
+type Refusals = LazyLock<Mutex<HashMap<String, (Instant, u64)>>>;
+
+/// Refused raw Session events (MAR-147).
+static RAW_REFUSALS: Refusals = LazyLock::new(Default::default);
+
+/// Refused writes to a session the principal doesn't hold (MAR-155).
+static NOT_HELD_REFUSALS: Refusals = LazyLock::new(Default::default);
+
+/// `Some(n)`: log this refusal from `who`, and say `n` were left out before
+/// it. `None`: leave it out. One line per principal a [`RAW_REFUSAL_WINDOW`];
+/// past 1024 principals, ended windows are swept first.
+fn admit_refusal(refusals: &Refusals, who: &str, now: Instant) -> Option<u64> {
+    let mut seen = refusals.lock().unwrap_or_else(PoisonError::into_inner);
+    if seen.len() >= 1024 {
+        seen.retain(|_, (since, _)| now.duration_since(*since) < RAW_REFUSAL_WINDOW);
+    }
+    match seen.get_mut(who) {
+        Some((since, left)) if now.duration_since(*since) < RAW_REFUSAL_WINDOW => {
+            *left += 1;
+            None
+        }
+        Some((since, left)) => {
+            *since = now;
+            Some(std::mem::take(left))
+        }
+        None => {
+            seen.insert(who.to_owned(), (now, 0));
+            Some(0)
+        }
+    }
+}
+
+/// A refusal's journal line; tests read them back through `conn_log`'s capture.
+fn warn(line: String) {
+    log::warn!("{line}");
+    #[cfg(test)]
+    crate::conn_log::tests::capture(&line);
+}
+
+fn left_out(n: u64) -> String {
+    match n {
+        0 => String::new(),
+        n => format!(" ({n} more from it left out of the log before this)"),
+    }
+}
+
+/// The journal line for a refused write to `session`, which `who` doesn't
+/// hold (MAR-155), or `None` to leave it out (see [`admit_refusal`]). It names
+/// who tried and what, so an operator sees a paired machine reaching for
+/// another's session; like [`bind_to`], it doesn't name the holder.
+fn not_held_line(
+    who: Option<&str>,
+    what: &str,
+    session: &str,
+    held: bool,
+    now: Instant,
+) -> Option<String> {
+    let who = who.map_or_else(|| "an anonymous caller".to_owned(), who_is);
+    let more = left_out(admit_refusal(&NOT_HELD_REFUSALS, &who, now)?);
+    let holder = if held {
+        "another principal holds it"
+    } else {
+        "nobody holds it"
+    };
+    Some(format!(
+        "[auth] refused {what} on session {session} for {who}: {holder} (MAR-155){more}"
+    ))
+}
 
 /// The journal line for a refused raw Session event, or `None` to leave it
 /// out: one per principal a [`RAW_REFUSAL_WINDOW`], the next counting those
@@ -577,36 +682,13 @@ fn raw_refusal_line(
     now: Instant,
 ) -> Option<String> {
     let who = who.unwrap_or("an anonymous caller");
-    let left_out = {
-        let mut seen = RAW_REFUSALS.lock().unwrap_or_else(PoisonError::into_inner);
-        if seen.len() >= 1024 {
-            seen.retain(|_, (since, _)| now.duration_since(*since) < RAW_REFUSAL_WINDOW);
-        }
-        match seen.get_mut(who) {
-            Some((since, left)) if now.duration_since(*since) < RAW_REFUSAL_WINDOW => {
-                *left += 1;
-                return None;
-            }
-            Some((since, left)) => {
-                *since = now;
-                std::mem::take(left)
-            }
-            None => {
-                seen.insert(who.to_owned(), (now, 0));
-                0
-            }
-        }
-    };
+    let more = left_out(admit_refusal(&RAW_REFUSALS, who, now)?);
     let (what, instead) = match change {
         EventChange::Set => (
             "SET",
             "RegisterSession to register, or a SetSession* setter to change one field",
         ),
         EventChange::Delete => ("DEL", "LeaveSession to leave the roster"),
-    };
-    let more = match left_out {
-        0 => String::new(),
-        n => format!(" ({n} more from it left out of the log before this)"),
     };
     Some(format!(
         "[auth] refused a raw Session {what} for {} from {who}: a client writes a Session row \
@@ -1274,6 +1356,103 @@ mod tests {
         let bare =
             raw_refusal_line(Some("mar147-erin"), EventChange::Set, None, start).expect("logged");
         assert!(bare.contains("for (no id) from mar147-erin"), "{bare}");
+    }
+
+    #[test]
+    fn a_refused_write_to_a_session_not_held_is_logged_once_a_minute_per_principal() {
+        // MAR-155: each refused path says who tried, what, and on which session.
+        let binding = SessionBinding::new(AllowAll, None);
+        let alice = identity("mar155-alice");
+        let bob = identity("mar155-bob");
+        let carol = identity("mar155-carol");
+        assert!(
+            binding
+                .authorize(&alice, command("RegisterSession", &register("s155")))
+                .is_ok()
+        );
+        assert_eq!(
+            binding.authorize(
+                &bob,
+                command("SetSessionActivity", &json!({ "id": "s155" }))
+            ),
+            Err(AuthError::Forbidden)
+        );
+        let lines = crate::conn_log::tests::lines_with("mar155-bob");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("refused SetSessionActivity on session s155 for ")
+                && lines[0].contains("another principal holds it (MAR-155)"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines[0].contains("mar155-alice"),
+            "the holder isn't named: {lines:?}"
+        );
+        // Bob's further refusals this minute, of any kind, are counted, not logged.
+        let as_s155 = json!({ "asSession": "s155" });
+        assert!(
+            binding
+                .authorize(&bob, command("SendMessage", &as_s155))
+                .is_err()
+        );
+        assert!(
+            binding
+                .authorize(&bob, command("RegisterSession", &register("s155")))
+                .is_err()
+        );
+        assert_eq!(crate::conn_log::tests::lines_with("mar155-bob").len(), 1);
+        // Carol has her own minute; an event names its entity, and a session
+        // nobody holds says so.
+        let message = json!({ "id": "m155", "fromSessionId": "nobodys" });
+        assert_eq!(
+            binding.authorize(
+                &carol,
+                event(Message::ENTITY_NAME_STATIC, EventChange::Set, &message)
+            ),
+            Err(AuthError::Forbidden)
+        );
+        let lines = crate::conn_log::tests::lines_with("mar155-carol");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("refused a Message SET on session nobodys for ")
+                && lines[0].contains("nobody holds it"),
+            "{lines:?}"
+        );
+        // The holder's own writes log nothing.
+        assert!(
+            binding
+                .authorize(
+                    &alice,
+                    command("SetSessionActivity", &json!({ "id": "s155" }))
+                )
+                .is_ok()
+        );
+        assert!(crate::conn_log::tests::lines_with("mar155-alice").is_empty());
+    }
+
+    #[test]
+    fn a_not_held_line_counts_what_its_minute_left_out() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let line = |what, secs| not_held_line(Some("mar155-dave"), what, "s1", true, at(secs));
+        assert!(line("SetSessionActivity", 0).is_some());
+        assert!(line("LeaveSession", 10).is_none());
+        assert!(line("a RoomMember SET", 59).is_none());
+        let next = line("LeaveSession", 61).expect("a new minute");
+        assert!(
+            next.contains("refused LeaveSession on session s1 for mar155-dave"),
+            "{next}"
+        );
+        assert!(
+            next.contains("(2 more from it left out of the log before this)"),
+            "{next}"
+        );
+        let anonymous = not_held_line(None, "JoinRoom", "s2", false, at(1 << 30))
+            .expect("its own window: other tests' anonymous refusals are now");
+        assert!(
+            anonymous.contains("for an anonymous caller: nobody holds it"),
+            "{anonymous}"
+        );
     }
 
     #[test]
