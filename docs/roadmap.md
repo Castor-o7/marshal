@@ -959,3 +959,9 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   finding 7): `pid` is the shim's, a leaf, so a consumer measuring the agent's effort read the wrong process. Done when:
   the shim declares its parent's pid as `agent_pid` when it registers; both rosters show it, "unknown" for a shim from
   before this or a hook-only session; a setter leaves it alone; an old shim's re-registration clears it.
+- [ ] **MAR-154: pairing_e2e's flood test doesn't depend on how fast a loaded machine sends three tells.** Red on
+  local/check and on main under a full workspace run (jade-blenny hit it too): the `2/60` allowance refills one send
+  every 30 s, and three tells sent one after another took longer than that on a loaded machine, so the third went
+  through. Done when: the refill is the longest an allowance allows (`2/1`, 60 s), the three tells start together so
+  only the spread of their arrivals has to fit in it, exactly one of the three is refused (whichever it is) with its
+  reason, and a run that took longer than the refill says so instead of claiming the limit failed.

@@ -640,8 +640,8 @@ fn with_machines_paired_the_daemon_refuses_to_start_untold_and_runs_open_with_pl
     assert!(TcpStream::connect(("127.0.0.1", rig.ws)).is_ok());
 }
 
-/// MAR-88: with a machine allowance of `2/60`, a paired machine's third
-/// message in a minute is refused with a clear reason. Each `tell` is its own
+/// MAR-88: with a machine allowance of `2/1`, of three messages a paired
+/// machine sends at once, one is refused with a clear reason (MAR-154). Each `tell` is its own
 /// terminal session, so the machine's allowance is the one that bites across
 /// them; the session allowance is covered by the unit tests. Nothing is
 /// limited otherwise: the other tests here send freely with no allowance set.
@@ -650,11 +650,17 @@ fn a_send_allowance_refuses_a_flood_with_a_reason() {
     let Some(_) = daemon_bin() else {
         return;
     };
+    // MAR-154: the allowance refills by the clock, so a test of "the third is refused" holds only
+    // while the three arrive within one refill. Sent one after another, a loaded machine (a whole
+    // workspace run) took over 30 s for three tells, past the 2/60 allowance's 30 s refill, and the
+    // third went through. Now the refill is the longest an allowance can have (2/1: one send back
+    // per 60 s), and the three tells start together, so what has to fit in it is the spread of
+    // their arrivals, not the sum of three process start-ups. Which one is refused isn't fixed.
     let rig = Rig::start_with(
         &["--tls"],
         &[
-            ("MARSHAL_SEND_ALLOWANCE", "2/60"),
-            ("MARSHAL_MACHINE_SEND_ALLOWANCE", "2/60"),
+            ("MARSHAL_SEND_ALLOWANCE", "2/1"),
+            ("MARSHAL_MACHINE_SEND_ALLOWANCE", "2/1"),
         ],
     );
     std::fs::create_dir_all(rig.dir.path().join("work")).unwrap();
@@ -666,25 +672,43 @@ fn a_send_allowance_refuses_a_flood_with_a_reason() {
     assert!(wait_until(Duration::from_secs(10), || {
         text(&roster_of(&rig)).contains("flood-target")
     }));
-    for n in 1..=2 {
-        let out = rig
-            .remote_shim(None, &["tell", "flood-target", &format!("message {n}")])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "tell {n}: {}", text(&out));
-    }
-    let third = rig
-        .remote_shim(None, &["tell", "flood-target", "message 3"])
-        .output()
-        .unwrap();
-    let said = text(&third);
+    let started = std::time::Instant::now();
+    let tells: Vec<_> = (1..=3)
+        .map(|n| {
+            rig.remote_shim(None, &["tell", "flood-target", &format!("message {n}")])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let said: Vec<String> = tells
+        .into_iter()
+        .map(|t| text(&t.wait_with_output().unwrap()))
+        .collect();
+    let took = started.elapsed();
+    let refused: Vec<&String> = said
+        .iter()
+        .filter(|s| s.contains("--- 0 sent, 1 not sent"))
+        .collect();
+    let sent = said
+        .iter()
+        .filter(|s| s.contains("--- 1 sent, 0 not sent"))
+        .count();
     assert!(
-        said.contains("--- 0 sent, 1 not sent"),
-        "the third message in a minute went through: {said}"
+        took < Duration::from_secs(60),
+        "the three tells took {took:?}, longer than the allowance's 60 s refill, so whether the \
+         third is refused says nothing about the limit: {said:#?}"
+    );
+    assert_eq!(
+        (sent, refused.len()),
+        (2, 1),
+        "three tells at once under a burst of 2: two go, one is refused: {said:#?}"
     );
     assert!(
-        said.contains("too many messages from this machine"),
-        "the refusal didn't say why: {said}"
+        refused[0].contains("too many messages from this machine"),
+        "the refusal didn't say why: {}",
+        refused[0]
     );
 }
 
