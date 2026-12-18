@@ -31,6 +31,7 @@ mod rally_rooms;
 /// Fork only (MAR-88): send allowances, off unless the daemon installs them.
 pub mod rate;
 mod read_messages;
+mod refusal;
 mod room;
 mod room_member;
 mod room_tools;
@@ -52,6 +53,7 @@ pub use nickname::*;
 pub use notify::*;
 pub use rally_rooms::*;
 pub use read_messages::*;
+pub use refusal::*;
 pub use room::*;
 pub use room_member::*;
 pub use room_tools::*;

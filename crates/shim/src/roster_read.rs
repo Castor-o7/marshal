@@ -13,6 +13,12 @@
 //!   connection or a wait, not that the session behind it is working.
 //! - `declared`: what the session's own software reports, including its machine,
 //!   operator and `last_activity_at`. Any client can set these to anything.
+//!
+//! Beside the sessions, `refused_last_hour` lists what the daemon refused under
+//! auth in the last hour, per principal and kind (MAR-160): an old client
+//! that writes its row raw doesn't appear on the roster, and this says why.
+//! Every field is the daemon's own. It's empty in plain mode, and `null` from
+//! a daemon too old to keep it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,19 +27,23 @@ use anyhow::{Result, bail};
 use chrono::Utc;
 use hyphae::Gettable;
 use marshal_entities::{
-    GetAllSessionNicknames, GetAllSessions, GetAllWakeWatchers, Session, SessionNickname,
-    WakeWatcher, wake_state,
+    GetAllRefusals, GetAllSessionNicknames, GetAllSessions, GetAllWakeWatchers, Refusal, Session,
+    SessionNickname, WakeWatcher, wake_state,
 };
 use myko::client::{ConnectionStatus, MykoClient, QueryMapWatch};
 use serde_json::{Value, json};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
+/// How long, once the roster has come, to wait for the refusals: a daemon
+/// from before MAR-160 never answers that query.
+const REFUSALS_GRACE: Duration = Duration::from_secs(1);
 
 fn view(
     sessions: &[Arc<Session>],
     nicknames: &[Arc<SessionNickname>],
     watchers: &[Arc<WakeWatcher>],
+    refusals: Option<&[Arc<Refusal>]>,
     now_ms: i64,
 ) -> Value {
     let rows: Vec<Value> = sessions
@@ -95,7 +105,24 @@ fn view(
             })
         })
         .collect();
-    json!({ "read_at": now_ms, "sessions": rows })
+    let refused = refusals.map(|refusals| {
+        let mut refusals: Vec<&Arc<Refusal>> = refusals.iter().collect();
+        refusals.sort_by(|a, b| b.last_at.cmp(&a.last_at).then(a.id.0.cmp(&b.id.0)));
+        refusals
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "principal": r.principal,
+                    "kind": r.kind,
+                    "count": r.count,
+                    "since": r.since,
+                    "last_at": r.last_at,
+                    "advice": r.advice,
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    json!({ "read_at": now_ms, "sessions": rows, "refused_last_hour": refused })
 }
 
 pub async fn run() -> Result<()> {
@@ -107,6 +134,7 @@ pub async fn run() -> Result<()> {
     let nicknames =
         client.watch_query_map_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
     let watchers = client.watch_query_map_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
+    let refusals = client.watch_query_map_state::<GetAllRefusals>(GetAllRefusals {});
     let address = crate::daemon_address();
     crate::tls_link::connect(&client, address.clone());
 
@@ -124,6 +152,12 @@ pub async fn run() -> Result<()> {
         tokio::time::sleep(POLL).await;
     }
 
+    let grace = Instant::now();
+    while !refusals.ready().get() && grace.elapsed() < REFUSALS_GRACE {
+        tokio::time::sleep(POLL).await;
+    }
+    let refusals = refusals.ready().get().then(|| values(&refusals));
+
     let mut sessions = values(&sessions);
     // A map has no order of its own: list sessions oldest connection first.
     sessions
@@ -132,6 +166,7 @@ pub async fn run() -> Result<()> {
         &sessions,
         &values(&nicknames),
         &values(&watchers),
+        refusals.as_deref(),
         Utc::now().timestamp_millis(),
     );
     println!("{}", serde_json::to_string_pretty(&output)?);
@@ -186,7 +221,7 @@ mod tests {
 
     #[test]
     fn claims_are_kept_apart_from_the_daemons_record() {
-        let v = view(&[session()], &[], &[], 100);
+        let v = view(&[session()], &[], &[], Some(&[]), 100);
         let row = &v["sessions"][0];
         assert_eq!(v["read_at"], 100);
         assert_eq!(row["declared"]["machine"], "host-a");
@@ -211,12 +246,52 @@ mod tests {
         let mut s = (*session()).clone();
         s.current_task_at = Some(40_000);
         s.shim_version = Some("0.61.0".into());
-        let v = view(&[Arc::new(s)], &[], &[], 100_500);
+        let v = view(&[Arc::new(s)], &[], &[], Some(&[]), 100_500);
         let row = &v["sessions"][0];
         assert_eq!(row["recorded"]["current_task_at"], 40_000);
         assert_eq!(row["recorded"]["current_task_age_s"], 60);
         assert!(row["declared"].get("current_task_at").is_none());
         assert_eq!(row["declared"]["shim"]["version"], "0.61.0");
+    }
+
+    #[test]
+    fn refusals_are_listed_newest_first_and_null_from_an_older_daemon() {
+        // MAR-160: the daemon's own fields only, newest first.
+        let refusal = |principal: &str, kind: &str, last_at: i64| {
+            Arc::new(Refusal {
+                id: marshal_entities::RefusalId(Arc::from(format!("{kind}:{principal}"))),
+                principal: principal.into(),
+                kind: kind.into(),
+                advice: marshal_entities::refusal_advice(kind).into(),
+                count: 3,
+                since: 10,
+                last_at,
+            })
+        };
+        let refusals = [
+            refusal("laptop", marshal_entities::REFUSED_NOT_HELD, 40),
+            refusal("unpaired", marshal_entities::REFUSED_RAW_SESSION_WRITE, 90),
+        ];
+        let v = view(&[session()], &[], &[], Some(&refusals), 100);
+        let listed = v["refused_last_hour"].as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["principal"], "unpaired");
+        assert_eq!(listed[0]["kind"], "raw-session-write");
+        assert_eq!(listed[0]["count"], 3);
+        assert!(
+            listed[0]["advice"]
+                .as_str()
+                .unwrap()
+                .contains("RegisterSession")
+        );
+        assert_eq!(listed[1]["principal"], "laptop");
+        let none = view(&[session()], &[], &[], Some(&[]), 100);
+        assert_eq!(none["refused_last_hour"], json!([]), "plain mode: nothing");
+        let old = view(&[session()], &[], &[], None, 100);
+        assert!(
+            old["refused_last_hour"].is_null(),
+            "a daemon that doesn't keep them"
+        );
     }
 
     #[test]
@@ -228,10 +303,10 @@ mod tests {
                 session_id: None,
             })
         };
-        let v = view(&[session()], &[], &[watcher(101)], 100);
+        let v = view(&[session()], &[], &[watcher(101)], Some(&[]), 100);
         assert_eq!(v["sessions"][0]["wake"], "waiting");
         assert_eq!(v["sessions"][0]["recorded"]["waiting_until"], 101);
-        let v = view(&[session()], &[], &[watcher(100)], 100);
+        let v = view(&[session()], &[], &[watcher(100)], Some(&[]), 100);
         assert_eq!(v["sessions"][0]["wake"], "none");
         assert_eq!(v["sessions"][0]["recorded"]["waiting"], false);
     }

@@ -944,6 +944,17 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   counting those left out, through MAR-147's limiter, kept separately from its raw-event refusals.
   Plain mode can't do it (threat model). A row whose host gives it to someone else keeps MAR-145's
   own line.
+- [x] **MAR-160: Under auth, the roster says what the daemon refused in the last hour.** myko sends
+  no reply to a refused event, so an old client (v0.60.2's plugins, a console from before MAR-143)
+  under auth just doesn't appear, and only the journal says why. `SessionBinding` tallies its
+  refusals per principal and kind (MAR-147's raw Session writes, MAR-155's writes to a session not
+  held), and the cleanup sweep writes them as daemon-owned `Refusal` rows, each at most once a
+  minute. `marshal-shim roster` lists them as `refused_last_hour` (`null` from an older daemon), and
+  the TUI's header notes the latest two. Every field is the daemon's own: the principal as it names
+  it (`unpaired` for no principal), fixed kind and advice strings, no session id. Bounded at 1024
+  pairs, gone an hour after their last refusal, possibly forgotten by a restart; none in plain mode.
+  A client check of its own row was weighed and left: the clients refused are old builds that can't
+  gain one.
 - [ ] **MAR-145: Who holds each session survives a daemon restart.** From the 12-18 TLS and pairing rehearsal,
   which showed MAR-83's gap happening: after a restart, before a parked remote session's next hook, a host
   session posing as it was accepted, and the owner's own hook was then refused. lucid-stag made it a blocker for

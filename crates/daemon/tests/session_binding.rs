@@ -50,7 +50,9 @@ impl Authenticator for Tokens {
         Box::pin(async move {
             let subject = credentials
                 .bearer
-                .filter(|token| ["alice", "bob", "murph-local"].contains(&token.as_str()))
+                .filter(|token| {
+                    ["alice", "bob", "murph-local", "mar160-carol"].contains(&token.as_str())
+                })
                 .ok_or(AuthError::Unauthenticated)?;
             Ok(AuthenticatedIdentity {
                 user_id: None,
@@ -368,6 +370,72 @@ async fn plain_mode_is_unchanged() -> TestResult {
     send_event(&mut bob, &session("s1", 3), MEventType::DEL).await?;
     assert_eq!(register(&mut bob, "s2", 1).await?, ok());
     assert_eq!(pid_of(&plain, "s1"), None, "a raw DEL");
+    // MAR-160: with no binding nothing is refused, so nothing is tallied for
+    // the roster. These callers are anonymous, which is "unpaired" there;
+    // this binary's auth tests are all named principals.
+    for kind in [
+        marshal_entities::REFUSED_RAW_SESSION_WRITE,
+        marshal_entities::REFUSED_NOT_HELD,
+    ] {
+        assert_eq!(
+            daemon::auth::session_binding::tallied("unpaired", kind),
+            None
+        );
+    }
+    Ok(())
+}
+
+/// MAR-160: under auth, a refused raw write reaches the store as a `Refusal`
+/// row on the next sweep, named by the daemon, which a reader of the roster
+/// sees; a client can't clear it.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_auth_a_refusal_is_on_the_roster_after_the_sweep() -> TestResult {
+    let guarded = daemon(true, None).await?;
+    let mut carol = connect(&guarded, Some("mar160-carol")).await?;
+    send_event(&mut carol, &session("s160", 1), MEventType::SET).await?;
+    assert_eq!(
+        register(&mut carol, "s160b", 2).await?,
+        ok(),
+        "after the event"
+    );
+    let ctx = guarded.server.ctx();
+    daemon::cleanup::sweep_refusals(&ctx, chrono::Utc::now().timestamp_millis());
+    let rows: Vec<Arc<marshal_entities::Refusal>> = daemon::succession::internal_ctx(&ctx)
+        .exec_query(marshal_entities::GetAllRefusals {})
+        .expect("refusals");
+    let row = rows
+        .iter()
+        .find(|r| r.principal.ends_with("mar160-carol"))
+        .unwrap_or_else(|| panic!("no row for carol: {rows:?}"));
+    assert_eq!(row.kind, marshal_entities::REFUSED_RAW_SESSION_WRITE);
+    assert!(row.count >= 1);
+    assert!(!row.principal.contains("s160"), "no session id: {row:?}");
+    // A client's write over it is refused like any daemon-owned row's.
+    let mut forged = serde_json::to_value(row.as_ref())?;
+    forged["count"] = 0.into();
+    forged["advice"] = "nothing to see".into();
+    send_event_as(
+        &mut carol,
+        marshal_entities::Refusal::ENTITY_NAME_STATIC,
+        forged,
+    )
+    .await?;
+    assert_eq!(
+        register(&mut carol, "s160c", 3).await?,
+        ok(),
+        "after the event"
+    );
+    let still: Vec<Arc<marshal_entities::Refusal>> = daemon::succession::internal_ctx(&ctx)
+        .exec_query(marshal_entities::GetAllRefusals {})
+        .expect("refusals");
+    let kept = still
+        .iter()
+        .find(|r| r.id == row.id)
+        .expect("the row stays");
+    assert_eq!(
+        (kept.count, kept.advice.as_str()),
+        (row.count, row.advice.as_str())
+    );
     Ok(())
 }
 
