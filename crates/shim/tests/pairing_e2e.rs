@@ -885,3 +885,94 @@ fn a_pairing_needs_only_the_daemon_port() {
         rig.log()
     );
 }
+
+/// MAR-138: unpairing a machine drops its sessions from the roster at once,
+/// with a journal line each, rather than leaving them looking live for the
+/// reconnect grace. Only the sessions the machine's token holds go: a host
+/// session that declares the same machine name stays. The mail waiting for a
+/// dropped session isn't lost: paired again, the machine is offered it on the
+/// first hook.
+#[test]
+fn unpairing_drops_the_machines_sessions_at_once_and_pairing_again_finds_their_mail() {
+    let Some(_) = daemon_bin() else {
+        return;
+    };
+    let rig = Rig::start(&["--tls"]);
+    std::fs::create_dir_all(rig.dir.path().join("work")).unwrap();
+    let on_roster = |id: &str| text(&roster_of(&rig)).contains(id);
+
+    let code = rig.pair_code("laptop");
+    let out = rig.remote_shim(None, &["pair", &code]).output().unwrap();
+    assert!(out.status.success(), "pair: {}", text(&out));
+    let joined = rig.hook(
+        rig.remote_shim(None, &[]),
+        "session-start",
+        "laptop-session",
+    );
+    assert!(joined.status.success(), "session-start: {}", text(&joined));
+    // A host session calling itself by the machine's name.
+    let mut poser = rig.local_shim(&[]);
+    poser.env("MARSHAL_HOST", "laptop");
+    let posed = rig.hook(poser, "session-start", "host-says-laptop");
+    assert!(posed.status.success(), "session-start: {}", text(&posed));
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            machine_of(&rig, "laptop-session").as_deref() == Some("laptop")
+                && machine_of(&rig, "host-says-laptop").as_deref() == Some("laptop")
+        }),
+        "both sessions should show as laptop's: {}",
+        text(&roster_of(&rig))
+    );
+
+    // Mail for the laptop's session, not yet read.
+    let told = rig
+        .local_shim(&["tell", "laptop-session", "kept while you were out"])
+        .output()
+        .unwrap();
+    assert!(told.status.success(), "tell: {}", text(&told));
+
+    let out = rig.daemon_cmd(&["unpair", "laptop"]).output().unwrap();
+    assert!(out.status.success(), "unpair: {}", text(&out));
+    assert!(
+        wait_until(Duration::from_secs(10), || !on_roster("laptop-session")),
+        "the revoked machine's session stayed on the roster\ndaemon log:\n{}",
+        rig.log()
+    );
+    assert!(
+        rig.log().contains(
+            "[cleanup] dropped session laptop-session: its machine laptop's pairing was revoked"
+        ),
+        "no journal line for the dropped session\ndaemon log:\n{}",
+        rig.log()
+    );
+    // Two more sweeps, and the host's session is still there.
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(
+        on_roster("host-says-laptop"),
+        "a host session declaring the revoked machine's name was swept\ndaemon log:\n{}",
+        rig.log()
+    );
+    assert!(
+        !rig.log().contains("dropped session host-says-laptop"),
+        "{}",
+        rig.log()
+    );
+
+    // Paired again: the first hook registers the session and offers the mail.
+    let code = rig.pair_code("laptop");
+    let out = rig.remote_shim(None, &["pair", &code]).output().unwrap();
+    assert!(out.status.success(), "pair again: {}", text(&out));
+    let back = rig.hook(
+        rig.remote_shim(None, &[]),
+        "session-start",
+        "laptop-session",
+    );
+    assert!(back.status.success(), "session-start: {}", text(&back));
+    assert!(
+        text(&back).contains("kept while you were out"),
+        "the mail wasn't offered on the first hook after pairing again: {}\ndaemon log:\n{}",
+        text(&back),
+        rig.log()
+    );
+    assert!(on_roster("laptop-session"), "{}", text(&roster_of(&rig)));
+}

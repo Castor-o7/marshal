@@ -76,8 +76,15 @@ never sent in clear: the shim presents it only over TLS or to loopback.
 
 **A stolen machine.** `marshal-daemon unpair <name>` forgets its token; its open connections close
 within about a second (the token cache plus myko's recheck) and its next connection gets 401.
-Pairing the same name again does the same to the old token. Only hashes of tokens are stored, so
-the daemon's files can't be used to connect.
+Pairing the same name again does the same to the old token. The sessions the machine's token
+held leave the roster on the cleanup sweeper's next tick (3 s), each with a `[cleanup] dropped
+session SID: its machine NAME's pairing was revoked` line; mail waiting for them stays, and is
+offered again if the machine is paired again (MAR-138). A session is dropped for who holds it, not
+for the host it declares, so a host session calling itself by the machine's name stays. The
+limit: after a daemon restart, who holds which session is unknown until each session's next hook
+(MAR-83, below), so a machine revoked in that window keeps its rows until the reconnect grace ends
+(20 minutes for another host's). Only hashes of tokens are stored, so the daemon's files can't be
+used to connect.
 
 ## What the journal records
 
@@ -132,10 +139,20 @@ Honest, and each with where it closes.
 - **After a daemon restart, who holds which session is forgotten** while the sessions persist (the
   binding table is in memory). Until each owner's next hook, any paired token could claim a
   surviving id. MAR-83's succession work is where this closes.
-- **No connection limits and no send allowance.** One paired machine can open as many connections
-  and send as many messages as it likes. MAR-88, off unless configured.
-- **No sender allow-list.** Every paired machine may send to every session. MAR-89, off unless
-  configured.
+- **Connection caps and send allowances are off unless configured** (MAR-88). With them unset, one
+  paired machine can open as many connections and send as many messages as it likes.
+  `MARSHAL_MAX_CONNECTIONS` and `MARSHAL_MAX_CONNECTIONS_PER_PEER` cap the open connections in
+  total and per peer address on each TLS listener (`limits::ConnLimits::try_acquire`, called by
+  `tls::serve` before the handshake). They apply only with `--tls`; a plain daemon reads them, says
+  so, and applies nothing. `MARSHAL_SEND_ALLOWANCE` and `MARSHAL_MACHINE_SEND_ALLOWANCE` (`burst/per
+  minute`) limit messages per sending session and per machine (`rate::take`, in `SendMessage` and
+  `BroadcastMessage`), in every mode.
+- **The sender allow-list is off unless configured** (MAR-89). With no `allowed-senders` file in
+  the state directory, every paired machine may send to every session. With one, only the machines
+  it names may send, and a file that names none refuses everyone; the daemon rereads it every 2 s
+  (`controls::run`) and `controls::sender_allowed` enforces it in `SendMessage` and
+  `BroadcastMessage`. It matches the sender's `host` name, which the hook path takes from the
+  machine's pairing (`attested_host`), so a paired machine can't send as another one.
 - **The daemon host's own sessions are one principal.** A prompt-injected session on the host
   can act as another host session. Per-session tokens on the host would close it; not planned.
 - **myko's loopback port can be taken before myko binds it** (it binds the port itself and says
