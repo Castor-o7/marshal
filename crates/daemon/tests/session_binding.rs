@@ -360,6 +360,43 @@ async fn plain_mode_is_unchanged() -> TestResult {
         "a re-register by anyone"
     );
     assert_eq!(pid_of(&plain, "s1"), Some(2));
+    // MAR-147 refuses raw Session events only under auth: with no authorizer
+    // they still write, as they always have.
+    send_event(&mut alice, &session("s1", 3), MEventType::SET).await?;
+    assert_eq!(set_activity(&mut alice, "s1", "plain-2").await?, ok());
+    assert_eq!(pid_of(&plain, "s1"), Some(3), "a raw SET");
+    send_event(&mut bob, &session("s1", 3), MEventType::DEL).await?;
+    assert_eq!(register(&mut bob, "s2", 1).await?, ok());
+    assert_eq!(pid_of(&plain, "s1"), None, "a raw DEL");
+    Ok(())
+}
+
+/// MAR-147: under auth the commands are the only way to write a row, so each
+/// of them still works end to end: register, a setter, and leave.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_auth_the_session_commands_still_write_the_row() -> TestResult {
+    let guarded = daemon(true, None).await?;
+    let mut alice = connect(&guarded, Some("alice")).await?;
+    let mut bob = connect(&guarded, Some("bob")).await?;
+    assert_eq!(register(&mut alice, "s1", 1).await?, ok());
+    assert_eq!(pid_of(&guarded, "s1"), Some(1));
+    assert_eq!(set_activity(&mut alice, "s1", "busy-1").await?, ok());
+    let activity = sessions(&guarded)
+        .iter()
+        .find(|s| s.id.0.as_ref() == "s1")
+        .and_then(|s| s.activity.clone());
+    assert_eq!(activity.as_deref(), Some("busy"));
+    let leave = || json!({ "id": "s1" });
+    assert_eq!(
+        command(&mut bob, "LeaveSession", leave(), "bob-leave").await?,
+        denied()
+    );
+    assert_eq!(pid_of(&guarded, "s1"), Some(1));
+    assert_eq!(
+        command(&mut alice, "LeaveSession", leave(), "alice-leave").await?,
+        ok()
+    );
+    assert_eq!(pid_of(&guarded, "s1"), None, "LeaveSession took the row");
     Ok(())
 }
 
@@ -395,8 +432,8 @@ async fn a_session_is_not_taken_over_by_another_principal() -> TestResult {
         denied(),
         "RegisterSession"
     );
-    // The shim's fallback, a raw Session SET, is refused the same way. Bob's
-    // own command afterwards shows the event was handled before it.
+    // A raw Session SET is refused outright (MAR-147). Bob's own command
+    // afterwards shows the event was handled before it.
     send_event(&mut bob, &session("s1", 3), MEventType::SET).await?;
     assert_eq!(register(&mut bob, "s2", 2).await?, ok());
     assert_eq!(pid_of(&guarded, "s1"), Some(1), "s1 is still alice's row");
@@ -436,17 +473,22 @@ async fn a_binding_goes_when_its_session_ends() -> TestResult {
     let mut bob = connect(&guarded, Some("bob")).await?;
     assert_eq!(register(&mut alice, "s1", 1).await?, ok());
     assert!(binding.table().owner_of("s1").is_some());
-    // Bob can't end it; alice can, and that releases it.
+    // A raw DEL ends nobody's row (MAR-147), not even alice's own. Each
+    // sender's next command shows its event was handled before it.
     send_event(&mut bob, &session("s1", 1), MEventType::DEL).await?;
     assert_eq!(register(&mut bob, "s2", 2).await?, ok());
-    assert_eq!(pid_of(&guarded, "s1"), Some(1));
     send_event(&mut alice, &session("s1", 1), MEventType::DEL).await?;
-    assert_eq!(set_activity(&mut alice, "s1", "after-del").await?, denied());
+    assert_eq!(set_activity(&mut alice, "s1", "after-raw").await?, ok());
+    assert_eq!(pid_of(&guarded, "s1"), Some(1));
+    // The daemon's own paths release it (session-end, the sweep, forget,
+    // and LeaveSession's after-leave steps, which this harness doesn't link).
+    // myko's DeleteSession isn't used here: under auth an allowed one never
+    // answers on main either (reported with MAR-147; not this change's).
+    assert!(binding.table().release("s1"));
     assert!(
         binding.table().owner_of("s1").is_none(),
-        "the DEL released it"
+        "the release freed it"
     );
-    assert_eq!(pid_of(&guarded, "s1"), None);
     assert_eq!(
         register(&mut bob, "s1", 5).await?,
         ok(),

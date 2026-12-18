@@ -9,23 +9,28 @@
 //!
 //! What it checks, once the inner authorizer has allowed the request:
 //!
-//! - `RegisterSession`, and a raw `Session` SET (the shim's fallback for an
-//!   old daemon): the session's id is claimed for the caller. An id another
-//!   principal holds is refused, so a session can't be taken over across
-//!   principals. The same principal re-registering its id (a restart, MAR-9)
-//!   is fine.
+//! - `RegisterSession`: the session's id is claimed for the caller. An id
+//!   another principal holds is refused, so a session can't be taken over
+//!   across principals. The same principal re-registering its id (a restart,
+//!   MAR-9) is fine.
+//! - A client's raw `Session` SET or DEL is refused outright (MAR-147), its
+//!   own row or not: the commands (`RegisterSession`, the `SetSession*`
+//!   setters, `LeaveSession`) are the only way a client writes a row, each
+//!   under the daemon's Session write lock (MAR-136). Every current client
+//!   sends one only as a fallback for a daemon without the command. myko sends
+//!   a refused event no reply, so the journal says which command to use, one
+//!   line per principal a minute.
 //! - A command naming a session must name one the caller holds: `asSession`
 //!   on SendMessage, BroadcastMessage, ReadMessages, AckMessages, JoinRoom and
 //!   LeaveRoom, `id` on every `SetSession*` setter and on `LeaveSession`
 //!   (MAR-143; the binding goes once its row has), and `id` on myko's
 //!   generated `DeleteSession` and every id in `DeleteSessions` (MAR-141). A
-//!   delete releases what it names, as a client's `Session` DEL does. myko
-//!   checks a command again just before running it, so a delete also passes
-//!   for the principal whose own delete released the id moments before
-//!   (MAR-152); without that, the holder's delete hung unanswered.
-//! - A client event writing another session's row: a `Session` DEL, a
-//!   `Message` (as its sender), a `MessageRead`, a `RoomMember` or a
-//!   `WakeWatcher`.
+//!   delete releases what it names. myko checks a command again just before
+//!   running it, so a delete also passes for the principal whose own delete
+//!   released the id moments before (MAR-152); without that, the holder's
+//!   delete hung unanswered.
+//! - A client event writing another session's row: a `Message` (as its
+//!   sender), a `MessageRead`, a `RoomMember` or a `WakeWatcher`.
 //! - `SessionIdentity`, `SessionNickname` and `Succession` are the daemon's
 //!   own: no client may write them. (Declaring them `server_owned` upstream
 //!   would refuse that in plain mode too. That's a MAR-15 question.)
@@ -51,8 +56,9 @@
 //! covered here. That's MAR-81.
 //!
 //! A binding goes when its session does: the hook listener's session-end,
-//! the cleanup sweep, `marshal-daemon forget` and a client's own `Session`
-//! DEL all call [`release`], so the table can't grow without bound. A
+//! the cleanup sweep, `marshal-daemon forget`, a client's `LeaveSession` and
+//! its own `DeleteSession(s)` all release it (a raw `Session` DEL is refused,
+//! MAR-147), so the table can't grow without bound. A
 //! released session's principal is remembered for a day, because succession
 //! (MAR-83) asks about dead sessions: a successor takes over a predecessor
 //! only within one principal, and [`same_principal`] answers from the live
@@ -64,9 +70,10 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use marshal_entities::{
@@ -556,34 +563,13 @@ impl<A: Authorizer> SessionBinding<A> {
     ) -> Result<(), AuthError> {
         let field = |name: &str| proposed.get(name).and_then(Value::as_str);
         if entity_type == Session::ENTITY_NAME_STATIC {
-            // A Session with no id is myko's to refuse.
-            let Some(id) = field("id") else { return Ok(()) };
-            return match change {
-                EventChange::Set => {
-                    // A paired machine's row carries its pairing's name as its
-                    // host, or no host (MAR-85); the command and hook paths set
-                    // it, and a raw SET may not say otherwise.
-                    if let Some(machine) = who.and_then(paired_machine)
-                        && let Some(declared) = proposed
-                            .get("host")
-                            .and_then(|h| h.get("name"))
-                            .and_then(Value::as_str)
-                        && declared != machine
-                    {
-                        log::warn!(
-                            "[auth] a paired machine's Session SET declared another host name; \
-                             refused"
-                        );
-                        return Err(AuthError::Forbidden);
-                    }
-                    self.table.claim(who, id)
-                }
-                EventChange::Delete => {
-                    self.table.must_own(who, id)?;
-                    self.table.release(id);
-                    Ok(())
-                }
-            };
+            // MAR-147: a row is written only through the commands, which take
+            // the Session write lock, attest a paired machine's host (MAR-85)
+            // and keep the fields the daemon writes.
+            if let Some(line) = raw_refusal_line(who, change, field("id"), Instant::now()) {
+                log::warn!("{line}");
+            }
+            return Err(AuthError::Forbidden);
         }
         if daemon_owned(entity_type) {
             return Err(AuthError::Forbidden);
@@ -633,6 +619,61 @@ impl<A: Authorizer> Authorizer for SessionBinding<A> {
     fn session_revision(&self, identity: Option<&AuthenticatedIdentity>) -> u64 {
         self.inner.session_revision(identity)
     }
+}
+
+/// How often a principal's refused raw Session events are logged (MAR-147).
+const RAW_REFUSAL_WINDOW: Duration = Duration::from_secs(60);
+
+/// Per principal: when its window began and how many were left out since.
+static RAW_REFUSALS: LazyLock<Mutex<HashMap<String, (Instant, u64)>>> =
+    LazyLock::new(Default::default);
+
+/// The journal line for a refused raw Session event, or `None` to leave it
+/// out: one per principal a [`RAW_REFUSAL_WINDOW`], the next counting those
+/// left out (a client retrying on every reconnect can't flood the journal).
+fn raw_refusal_line(
+    who: Option<&str>,
+    change: EventChange,
+    id: Option<&str>,
+    now: Instant,
+) -> Option<String> {
+    let who = who.unwrap_or("an anonymous caller");
+    let left_out = {
+        let mut seen = RAW_REFUSALS.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.len() >= 1024 {
+            seen.retain(|_, (since, _)| now.duration_since(*since) < RAW_REFUSAL_WINDOW);
+        }
+        match seen.get_mut(who) {
+            Some((since, left)) if now.duration_since(*since) < RAW_REFUSAL_WINDOW => {
+                *left += 1;
+                return None;
+            }
+            Some((since, left)) => {
+                *since = now;
+                std::mem::take(left)
+            }
+            None => {
+                seen.insert(who.to_owned(), (now, 0));
+                0
+            }
+        }
+    };
+    let (what, instead) = match change {
+        EventChange::Set => (
+            "SET",
+            "RegisterSession to register, or a SetSession* setter to change one field",
+        ),
+        EventChange::Delete => ("DEL", "LeaveSession to leave the roster"),
+    };
+    let more = match left_out {
+        0 => String::new(),
+        n => format!(" ({n} more from it left out of the log before this)"),
+    };
+    Some(format!(
+        "[auth] refused a raw Session {what} for {} from {who}: a client writes a Session row \
+         only through a command; use {instead} (MAR-147){more}",
+        id.unwrap_or("(no id)")
+    ))
 }
 
 /// The daemon's entities that no client may write: the nickname sagas and
@@ -890,13 +931,13 @@ mod tests {
                 .authorize(&alice, command("RegisterSession", &register("s1")))
                 .is_ok()
         );
-        assert!(
-            binding
-                .authorize(
-                    &alice,
-                    event(Session::ENTITY_NAME_STATIC, EventChange::Set, &row)
-                )
-                .is_ok()
+        // MAR-147: a raw SET is refused even for the holder's own row.
+        assert_eq!(
+            binding.authorize(
+                &alice,
+                event(Session::ENTITY_NAME_STATIC, EventChange::Set, &row)
+            ),
+            Err(AuthError::Forbidden)
         );
     }
 
@@ -1203,6 +1244,162 @@ mod tests {
     }
 
     #[test]
+    fn under_auth_a_raw_session_event_is_refused_and_every_command_still_works() {
+        // MAR-147: each refused path.
+        let local = principal("murph-local");
+        let binding = SessionBinding::new(AllowAll, Some(&local));
+        let alice = identity("alice");
+        let bob = identity("bob");
+        let host = identity("murph-local");
+        assert!(
+            binding
+                .authorize(&alice, command("RegisterSession", &register("s1")))
+                .is_ok()
+        );
+        let row = json!({ "id": "s1", "pid": 1, "cwd": "/w" });
+        let fresh = json!({ "id": "never-registered", "pid": 1, "cwd": "/w" });
+        for change in [EventChange::Set, EventChange::Delete] {
+            for (who, what, proposed) in [
+                (Some(&alice), "its own row", &row),
+                (Some(&bob), "another's row", &row),
+                (Some(&alice), "a row nobody holds", &fresh),
+                (Some(&host), "the local principal", &row),
+                (None, "an anonymous caller", &row),
+            ] {
+                let request = event(Session::ENTITY_NAME_STATIC, change, proposed);
+                let answer = match who {
+                    Some(who) => binding.authorize(who, request),
+                    None => binding.authorize_anonymous(request),
+                };
+                assert_eq!(answer, Err(AuthError::Forbidden), "{change:?}: {what}");
+            }
+        }
+        let no_id = json!({ "pid": 1 });
+        assert_eq!(
+            binding.authorize(
+                &alice,
+                event(Session::ENTITY_NAME_STATIC, EventChange::Set, &no_id)
+            ),
+            Err(AuthError::Forbidden),
+            "nor one with no id"
+        );
+        assert_eq!(
+            binding.table().owner_of("s1").as_deref(),
+            Some(principal_key(&alice.principal).as_str()),
+            "a refused raw event neither claims nor releases"
+        );
+        assert_eq!(binding.table().owner_of("never-registered"), None);
+
+        // And each command path still works for the holder.
+        for setter in [
+            "SetSessionGitBranch",
+            "SetSessionSessionName",
+            "SetSessionActivity",
+            "SetSessionActivityAt",
+            "SetSessionLastActivityAt",
+            "SetSessionLastTool",
+            "SetSessionLastToolAt",
+            "SetSessionWaiterUnreachableSince",
+            "SetSessionCurrentTask",
+        ] {
+            assert!(
+                binding
+                    .authorize(&alice, command(setter, &json!({ "id": "s1" })))
+                    .is_ok(),
+                "{setter}"
+            );
+            assert_eq!(
+                binding.authorize(&bob, command(setter, &json!({ "id": "s1" }))),
+                Err(AuthError::Forbidden),
+                "{setter} by another"
+            );
+        }
+        assert!(
+            binding
+                .authorize(&alice, command("RegisterSession", &register("s1")))
+                .is_ok()
+        );
+        assert!(
+            binding
+                .authorize(&alice, command("LeaveSession", &json!({ "id": "s1" })))
+                .is_ok()
+        );
+        assert!(
+            binding
+                .authorize(&alice, command("DeleteSession", &json!({ "id": "s1" })))
+                .is_ok()
+        );
+        // Other entities' events are as before: a Message as its own sender.
+        assert!(
+            binding
+                .authorize(&alice, command("RegisterSession", &register("s2")))
+                .is_ok()
+        );
+        let message = json!({ "id": "m1", "fromSessionId": "s2" });
+        assert!(
+            binding
+                .authorize(
+                    &alice,
+                    event(Message::ENTITY_NAME_STATIC, EventChange::Set, &message)
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_refused_raw_session_event_is_logged_once_a_minute_per_principal() {
+        let start = Instant::now();
+        let line = |who: &str, change, at| raw_refusal_line(Some(who), change, Some("s9"), at);
+        let first = line("mar147-carol", EventChange::Set, start).expect("the first is logged");
+        assert!(
+            first.contains("raw Session SET for s9 from mar147-carol"),
+            "{first}"
+        );
+        assert!(first.contains("use RegisterSession to register"), "{first}");
+        assert!(
+            line(
+                "mar147-carol",
+                EventChange::Delete,
+                start + Duration::from_secs(5)
+            )
+            .is_none()
+        );
+        assert!(
+            line(
+                "mar147-carol",
+                EventChange::Set,
+                start + Duration::from_secs(30)
+            )
+            .is_none()
+        );
+        let other = line(
+            "mar147-dave",
+            EventChange::Delete,
+            start + Duration::from_secs(30),
+        )
+        .expect("another principal has its own minute");
+        assert!(
+            other.contains("use LeaveSession to leave the roster"),
+            "{other}"
+        );
+        let next = line(
+            "mar147-carol",
+            EventChange::Delete,
+            start + Duration::from_secs(61),
+        )
+        .expect("a new minute");
+        assert!(
+            next.contains("(2 more from it left out of the log before this)"),
+            "{next}"
+        );
+        // A row with no id says so. Each principal here is this test's own:
+        // the limiter is process-wide, and tests run in parallel.
+        let bare =
+            raw_refusal_line(Some("mar147-erin"), EventChange::Set, None, start).expect("logged");
+        assert!(bare.contains("for (no id) from mar147-erin"), "{bare}");
+    }
+
+    #[test]
     fn a_binding_goes_with_its_session() {
         let binding = SessionBinding::new(AllowAll, None);
         let alice = identity("alice");
@@ -1221,18 +1418,21 @@ mod tests {
             ),
             Err(AuthError::Forbidden)
         );
+        // MAR-147: so can't its holder, by a raw DEL; it leaves with
+        // LeaveSession, whose binding goes once the row has.
+        assert_eq!(
+            binding.authorize(
+                &alice,
+                event(Session::ENTITY_NAME_STATIC, EventChange::Delete, &row)
+            ),
+            Err(AuthError::Forbidden)
+        );
         assert!(
             binding
-                .authorize(
-                    &alice,
-                    event(Session::ENTITY_NAME_STATIC, EventChange::Delete, &row)
-                )
+                .authorize(&alice, command("LeaveSession", &row))
                 .is_ok()
         );
-        assert!(
-            binding.table().is_empty(),
-            "the holder's own DEL releases it"
-        );
+        assert!(binding.table().release("s1"), "still held until then");
         // The daemon's own paths (session-end, the sweep, forget) release too.
         assert!(
             binding
@@ -1575,7 +1775,10 @@ mod tests {
     }
 
     #[test]
-    fn a_paired_machines_session_set_may_not_declare_another_host() {
+    fn a_raw_session_set_is_refused_whatever_host_it_declares() {
+        // MAR-85 refused a paired machine's raw SET that declared another
+        // host; MAR-147 refuses every raw SET, so RegisterSession, which
+        // attests the host, is the only way a row is written.
         fn identity(subject: &str) -> AuthenticatedIdentity {
             AuthenticatedIdentity {
                 user_id: None,
@@ -1600,27 +1803,27 @@ mod tests {
             }
         }
         let laptop = identity("laptop");
-        let forged = json!({"id": "s-attest", "host": {"name": "forged"}});
-        let own = json!({"id": "s-attest", "host": {"name": "laptop"}});
-        let bare = json!({"id": "s-attest"});
-        let anything = json!({"id": "s-local", "host": {"name": "anything"}});
-        assert_eq!(
-            binding.authorize(&laptop, set(&forged)),
-            Err(AuthError::Forbidden),
-            "a forged host name under a paired principal"
-        );
-        assert!(
-            binding.authorize(&laptop, set(&own)).is_ok(),
-            "its own name"
-        );
-        assert!(
-            binding.authorize(&laptop, set(&bare)).is_ok(),
-            "no host at all is fine; the command path fills it"
-        );
         let local = identity("(local)");
-        assert!(
-            binding.authorize(&local, set(&anything)).is_ok(),
-            "the local principal declares what it likes"
-        );
+        for (who, row) in [
+            (
+                &laptop,
+                json!({"id": "s-attest", "host": {"name": "forged"}}),
+            ),
+            (
+                &laptop,
+                json!({"id": "s-attest", "host": {"name": "laptop"}}),
+            ),
+            (&laptop, json!({"id": "s-attest"})),
+            (
+                &local,
+                json!({"id": "s-local", "host": {"name": "anything"}}),
+            ),
+        ] {
+            assert_eq!(
+                binding.authorize(who, set(&row)),
+                Err(AuthError::Forbidden),
+                "{row}"
+            );
+        }
     }
 }
