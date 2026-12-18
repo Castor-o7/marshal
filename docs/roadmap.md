@@ -943,6 +943,11 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   - revoked while down.
 
   Plus unit tests of the format, the legacy rule and a healed failed write.
+- [x] **MAR-146: The web UI builds for wasm again, and CI builds it.** MAR-85 (cf28162d, 2026-11-09)
+  re-exported `session::paired_machine` from `marshal-entities`, and that function is native-only, so
+  `marshal-ui` hasn't compiled for `wasm32-unknown-unknown` since. Only upstream's release job built it,
+  and that never runs on this fork. The explicit re-export goes (`pub use session::*` already exports
+  both names where they exist), and the `check` job and `.ci/local.toml` build `marshal-ui` for wasm.
 - [ ] **MAR-144: The threat model's "not yet run" line says what the 12-18 rehearsals ran.** From the TLS and
   pairing turn-on rehearsals (lucid-stag, 12-18): the line still said "no IPv6 run". Two scratch rehearsals
   between network namespaces ran pairing, hooks through the front, wakes, a restart and a revoke on an IPv6-only
