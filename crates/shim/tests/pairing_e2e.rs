@@ -201,7 +201,8 @@ impl Rig {
         };
         assert!(
             rig.restart(flags),
-            "marshal-daemon {flags:?} didn't come up"
+            "marshal-daemon {flags:?} didn't come up\ndaemon log:\n{}",
+            rig.log()
         );
         rig
     }
@@ -229,6 +230,11 @@ impl Rig {
                 exited(&mut child) || TcpStream::connect(("127.0.0.1", probe)).is_ok()
             });
             if exited(&mut child) {
+                // Another test can take a port between `free_port` and the
+                // bind, and the daemon then exits: try new ports.
+                if self.log().contains("in use") {
+                    continue;
+                }
                 return false;
             }
             std::thread::sleep(Duration::from_millis(300));
