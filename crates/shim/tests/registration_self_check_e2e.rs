@@ -1,6 +1,8 @@
 //! MAR-125, end to end against the real `marshal-daemon` and `marshal-shim`: a
 //! shim whose roster row is bound to a connection that's gone registers again
-//! within its self-check window, instead of waiting for the reap.
+//! within its self-check window, instead of waiting for the reap. And MAR-131:
+//! a `marshal://messages` read made in that state is held until the shim is
+//! registered again, not refused.
 //!
 //! That's the state a daemon restart leaves when the shim's registration on
 //! reconnect is lost: the row replays with the old connection's `client_id`. The
@@ -17,6 +19,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,7 +28,7 @@ use marshal_entities::{GetAllSessions, Session};
 use myko::client::MykoClient;
 use myko::entities::client::GetAllClients;
 use myko::wire::{MEvent, MEventType};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const SHIM: &str = env!("CARGO_BIN_EXE_marshal-shim");
 const SESSION: &str = "self-check-e2e-0000-0000-000000000001";
@@ -43,6 +46,8 @@ struct Rig {
     ws: u16,
     daemon: Child,
     shim: Option<(Child, ChildStdin)>,
+    lines: Option<mpsc::Receiver<String>>,
+    next_id: u64,
 }
 
 impl Rig {
@@ -94,6 +99,8 @@ impl Rig {
                     ws,
                     daemon,
                     shim: None,
+                    lines: None,
+                    next_id: 0,
                 };
             }
             let _ = daemon.kill();
@@ -124,16 +131,52 @@ impl Rig {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn marshal-shim");
-        let mut stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        // Drain its stdout so it never blocks writing.
-        thread::spawn(move || for _ in BufReader::new(stdout).lines().map_while(Result::ok) {});
-        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "self-check-e2e", "version": "0"}}});
-        writeln!(stdin, "{init}").unwrap();
-        stdin.flush().unwrap();
+        // Read its stdout as it comes, so it never blocks writing.
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         self.shim = Some((child, stdin));
+        self.lines = Some(lines);
+        self.rpc(
+            "initialize",
+            json!({"protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "self-check-e2e", "version": "0"}}),
+        )
+        .expect("MCP initialize");
+    }
+
+    /// One MCP request to the shim, and its result or its error.
+    fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let (_, stdin) = self.shim.as_mut().expect("the shim runs");
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{req}").map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())?;
+        let lines = self.lines.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let line = lines
+                .recv_timeout(left)
+                .map_err(|_| format!("no reply to {method}"))?;
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg["id"] == json!(id) {
+                if let Some(err) = msg.get("error") {
+                    return Err(format!("{method}: {err}"));
+                }
+                return Ok(msg["result"].clone());
+            }
+        }
+        Err(format!("no reply to {method}"))
     }
 }
 
@@ -167,6 +210,56 @@ async fn wait_for(within: Duration, what: &str, ok: impl Fn() -> bool) {
     panic!("{what} within {within:?}");
 }
 
+/// Wait for the shim to register, then bind its row to a second connection and
+/// close that one, as a lost registration after a daemon restart leaves the row.
+/// myko binds a raw SET to the connection it came on. Returns the shim's own
+/// connection id and the gone one.
+async fn stale_the_row(
+    address: &str,
+    sessions: &dyn Fn() -> Vec<Arc<Session>>,
+    live: &dyn Fn() -> HashSet<String>,
+) -> (String, String) {
+    wait_for(Duration::from_secs(20), "the shim registered", || {
+        binding(&sessions(), &live()).is_some_and(|(_, is_live)| is_live)
+    })
+    .await;
+    let (first, _) = binding(&sessions(), &live()).unwrap();
+    let stale = sessions()
+        .iter()
+        .find(|s| s.id.0.as_ref() == SESSION)
+        .unwrap()
+        .as_ref()
+        .clone();
+    let before: HashSet<String> = live();
+    let other = MykoClient::new();
+    other.set_address(Some(address.to_string()));
+    wait_for(
+        Duration::from_secs(10),
+        "the second connection is live",
+        || live().len() > before.len(),
+    )
+    .await;
+    other
+        .send_event(MEvent::from_item(&stale, MEventType::SET, "self-check-e2e"))
+        .expect("send the row on the second connection");
+    wait_for(
+        Duration::from_secs(10),
+        "the row bound to the second connection",
+        || binding(&sessions(), &live()).is_some_and(|(bound, _)| bound != first),
+    )
+    .await;
+    let (gone, _) = binding(&sessions(), &live()).unwrap();
+    other.set_address(None);
+    drop(other);
+    wait_for(
+        Duration::from_secs(10),
+        "the second connection closed",
+        || !live().contains(&gone),
+    )
+    .await;
+    (first, gone)
+}
+
 #[test]
 fn a_row_bound_to_a_gone_connection_is_registered_again_within_seconds() {
     let mut rig = Rig::new();
@@ -182,63 +275,65 @@ fn a_row_bound_to_a_gone_connection_is_registered_again_within_seconds() {
         let sessions = client.watch_query::<GetAllSessions>(GetAllSessions {});
         let clients = client.watch_query::<GetAllClients>(GetAllClients {});
         client.set_address(Some(rig.address()));
+        let rows = || sessions.get();
         let live =
             || -> HashSet<String> { clients.get().iter().map(|c| c.id.0.to_string()).collect() };
-        // The shim registers, bound to its live connection.
-        wait_for(Duration::from_secs(20), "the shim registered", || {
-            binding(&sessions.get(), &live()).is_some_and(|(_, is_live)| is_live)
-        })
-        .await;
-        let (first, _) = binding(&sessions.get(), &live()).unwrap();
-
-        // Its row is bound to a connection that's gone, as a lost registration
-        // after a daemon restart leaves it. myko binds a raw SET to the
-        // connection it came on, so a second connection sends it and closes.
-        let stale = sessions
-            .get()
-            .iter()
-            .find(|s| s.id.0.as_ref() == SESSION)
-            .unwrap()
-            .as_ref()
-            .clone();
-        let before: HashSet<String> = live();
-        let other = MykoClient::new();
-        other.set_address(Some(rig.address()));
-        wait_for(
-            Duration::from_secs(10),
-            "the second connection is live",
-            || live().len() > before.len(),
-        )
-        .await;
-        other
-            .send_event(MEvent::from_item(&stale, MEventType::SET, "self-check-e2e"))
-            .expect("send the row on the second connection");
-        wait_for(
-            Duration::from_secs(10),
-            "the row bound to the second connection",
-            || binding(&sessions.get(), &live()).is_some_and(|(bound, _)| bound != first),
-        )
-        .await;
-        let (gone, _) = binding(&sessions.get(), &live()).unwrap();
-        other.set_address(None);
-        drop(other);
-        wait_for(
-            Duration::from_secs(10),
-            "the second connection closed",
-            || !live().contains(&gone),
-        )
-        .await;
+        let (first, gone) = stale_the_row(&rig.address(), &rows, &live).await;
         let staled = Instant::now();
 
         // The self-check sees the binding names no live connection and registers
         // again: two 5 s ticks, well inside the 60 s local reap.
         wait_for(Duration::from_secs(20), "the shim registered again", || {
-            binding(&sessions.get(), &live())
-                .is_some_and(|(bound, is_live)| bound != gone && is_live)
+            binding(&rows(), &live()).is_some_and(|(bound, is_live)| bound != gone && is_live)
         })
         .await;
-        let (again, _) = binding(&sessions.get(), &live()).unwrap();
+        let (again, _) = binding(&rows(), &live()).unwrap();
         assert_eq!(again, first, "bound to the shim's own connection again");
         eprintln!("repaired in {:?}", staled.elapsed());
     });
+}
+
+/// MAR-131: the daemon finds whose mail to read by the connection's binding, so
+/// a read while the row is bound to a gone connection was refused
+/// `[unregistered]`. It's held until the shim is registered again, then read.
+#[test]
+fn a_messages_read_while_unregistered_is_held_not_refused() {
+    let mut rig = Rig::new();
+    rig.start_shim();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+    marshal_entities::link();
+    let client = MykoClient::new();
+    let sessions = client.watch_query::<GetAllSessions>(GetAllSessions {});
+    let clients = client.watch_query::<GetAllClients>(GetAllClients {});
+    client.set_address(Some(rig.address()));
+    let rows = || sessions.get();
+    let live = || -> HashSet<String> { clients.get().iter().map(|c| c.id.0.to_string()).collect() };
+    let (first, _) = rt.block_on(stale_the_row(&rig.address(), &rows, &live));
+
+    // At once, well before the self-check's two 5 s ticks could repair it.
+    let asked = Instant::now();
+    let read = rig.rpc(
+        "resources/read",
+        json!({"uri": "marshal://messages?inbox=true"}),
+    );
+    let took = asked.elapsed();
+    let read = read.unwrap_or_else(|e| panic!("the read was refused, not held: {e}"));
+    let text = read["contents"][0]["text"].as_str().unwrap_or_default();
+    let body: Value = serde_json::from_str(text).expect("the read is JSON");
+    assert!(body.get("messages").is_some(), "an inbox came back: {body}");
+    assert!(
+        took < Duration::from_secs(6),
+        "held no longer than the registration wait: {took:?}"
+    );
+    let (bound, is_live) = binding(&rows(), &live()).unwrap();
+    assert!(
+        is_live && bound == first,
+        "the shim registered again to read"
+    );
+    eprintln!("read after {took:?}");
 }

@@ -795,6 +795,13 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   binding is one of them, both in the 5 s self-check (which then registers again within ~10 s) and in the
   hold-until-registered before a write; an unread list falls back to the old test; with an end-to-end test against
   the real daemon and shim that fails on the old check.
+- [ ] **MAR-131: `marshal://messages` holds until the session is registered.** From chipper-chipmunk's delivery
+  review (candidate 7; muster's MUS-114). Corrected: an early read isn't answered empty or wrong. The daemon
+  finds whose mail to read by the connection's binding, so a read before the registration lands (just after
+  connecting, or a daemon restart) is refused `[unregistered]`. Done when: the read goes through the write tools'
+  hold (wait until registered, then retry once on an unbound refusal; not under Codex, which names itself by
+  `asSession`); with an end-to-end test, against the real daemon and shim, of a read made while the row is bound
+  to a gone connection, which fails on the old path.
 - [ ] **MAR-132: A reaped session keeps its ad-hoc rooms for 24 h, identity or not.** From chipper-chipmunk's delivery
   review (candidate 6), proposal agreed with the watchman. Auto-rooms come back with the registration saga and
   `rally:` rooms with Rally's next `SetRoomMembers`. Ad-hoc memberships were kept only for a session with an
