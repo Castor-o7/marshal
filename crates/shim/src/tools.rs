@@ -300,6 +300,12 @@ fn read_roster(host: &ToolHost, uri: &str) -> ResourceContent {
                 // anything.
                 "wake": marshal_entities::wake_state(s, &watchers, now_ms).as_str(),
                 "waiter_unreachable_since": s.waiter_unreachable_since,
+                // MAR-165: its last turn ended on its usage limit; `until` is
+                // the reset, when known. `wake` says "limited" meanwhile.
+                "usage_limited": s.usage_limited_at.map(|since| json!({
+                    "since": since,
+                    "until": s.usage_limited_until,
+                })),
                 // MUS-3: a role this session claims (`MARSHAL_IDENTITY`), which
                 // reaches it by name. Declared: any session can claim one.
                 "declared_role": s.identity.as_deref().filter(|i| *i != "none"),
@@ -518,12 +524,37 @@ const UNKNOWN_NEXT_STEP: &str = "Nothing has read this recipient's mail in the l
      hooks may not be installed, or it may be stuck). Don't resend: if it matters, tell your \
      operator.";
 
+/// What a sender is told when the recipient is parked on its usage limit
+/// (MAR-165), with the reset time in this machine's clock when it's known.
+fn limited_next_step(until: Option<i64>, now: chrono::DateTime<chrono::Local>) -> String {
+    use chrono::TimeZone;
+    let when = until
+        .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single())
+        .map(|at| {
+            if at.date_naive() == now.date_naive() {
+                format!(" until {}", at.format("%H:%M"))
+            } else {
+                format!(" until {}", at.format("%b %-d %H:%M"))
+            }
+        })
+        .unwrap_or_default();
+    format!(
+        "Its last turn ended on its usage limit{when}: nothing arrives until its usage resets or \
+         its operator prompts it. The message waits, unoffered, for its next prompt or tool call. \
+         Don't resend: if it can't wait, tell your operator."
+    )
+}
+
 /// How a stored message gets to its recipient, as far as the send can tell
 /// (MAR-149): pushed live, handed over by the waiter of an idle session, read
 /// at the next hook of a busy one, or not known.
 fn reaches(result: &SendMessageResult) -> &'static str {
     use marshal_entities::{LivePushStatus, WakeStatus};
-    if result.effective_live_push() == LivePushStatus::Delivered {
+    // First: a session parked on its usage limit runs nothing, pushed or
+    // woken, until it runs again (MAR-165).
+    if result.recipient_usage_limited_at.is_some() {
+        "limited"
+    } else if result.effective_live_push() == LivePushStatus::Delivered {
         "live"
     } else if result.effective_wake() == WakeStatus::Expected {
         "waiter"
@@ -596,6 +627,15 @@ fn send_message_output(result: &SendMessageResult) -> Value {
             }
         }
         "unknown" => out["next_step"] = json!(UNKNOWN_NEXT_STEP),
+        "limited" => {
+            if let Some(until) = result.recipient_usage_limited_until {
+                out["limited_until"] = json!(until);
+            }
+            out["next_step"] = json!(limited_next_step(
+                result.recipient_usage_limited_until,
+                chrono::Local::now()
+            ));
+        }
         _ => {}
     }
     out
@@ -1505,6 +1545,8 @@ mod tests {
             last_heard_at: None,
             harness: None,
             identity: None,
+            usage_limited_at: None,
+            usage_limited_until: None,
         })
     }
 
@@ -1576,6 +1618,8 @@ mod tests {
             wake,
             delivered_live,
             recipient_heard_at: None,
+            recipient_usage_limited_at: None,
+            recipient_usage_limited_until: None,
         }
     }
 
@@ -1611,6 +1655,39 @@ mod tests {
         assert_eq!(output["wake"], "unobserved");
         assert_eq!(output["delivered_live"], false);
         assert!(output.get("note").is_none());
+    }
+
+    /// MAR-165: a send to a session parked on its usage limit says so, even
+    /// when a waiter holds for it or a live push landed, with the reset time
+    /// in the sender's clock when it's known.
+    #[test]
+    fn a_send_to_a_limited_session_says_nothing_reaches_it_until_it_runs() {
+        use chrono::TimeZone;
+        let mut r = result(LivePushStatus::Delivered, WakeStatus::Expected, true);
+        r.recipient_usage_limited_at = Some(1);
+        let until = chrono::Local::now() + chrono::Duration::hours(1);
+        r.recipient_usage_limited_until = Some(until.timestamp_millis());
+        let out = send_message_output(&r);
+        assert_eq!(out["reaches"], "limited");
+        assert_eq!(out["limited_until"], until.timestamp_millis());
+        let step = out["next_step"].as_str().expect("says what happens");
+        assert!(
+            step.contains("usage limit") && step.contains("Don't resend"),
+            "{step}"
+        );
+        let clock = chrono::Local
+            .timestamp_millis_opt(until.timestamp_millis())
+            .unwrap()
+            .format("%H:%M")
+            .to_string();
+        assert!(step.contains(&clock), "{step}");
+        // Without a reset time, no "until".
+        r.recipient_usage_limited_until = None;
+        let out = send_message_output(&r);
+        assert_eq!(out["reaches"], "limited");
+        assert!(out.get("limited_until").is_none());
+        let step = out["next_step"].as_str().unwrap();
+        assert!(step.contains("its usage limit: nothing arrives"), "{step}");
     }
 
     /// MAR-149: a send says which path brings the message, never that it was

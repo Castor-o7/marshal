@@ -590,6 +590,8 @@ fn hook_session(id: &str, cwd: &str) -> Session {
         last_heard_at: None,
         harness: None,
         identity: None,
+        usage_limited_at: None,
+        usage_limited_until: None,
     }
 }
 

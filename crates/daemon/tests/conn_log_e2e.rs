@@ -166,6 +166,8 @@ fn register(id: &str) -> String {
         last_heard_at: None,
         harness: None,
         identity: None,
+        usage_limited_at: None,
+        usage_limited_until: None,
     };
     let event = MEvent::from_item(&session, MEventType::SET, &uuid::Uuid::new_v4().to_string());
     serde_json::to_string(&MykoMessage::Event(event)).unwrap()

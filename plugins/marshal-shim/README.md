@@ -112,6 +112,9 @@ The status line, and the hooks for the hook inbox and idle wake, go in `<project
     "Stop": [
       { "hooks": [{ "type": "command", "command": "marshal-shim claude-hook wait", "asyncRewake": true, "timeout": 2592000 }] }
     ],
+    "StopFailure": [
+      { "matcher": "rate_limit", "hooks": [{ "type": "command", "command": "marshal-shim claude-hook stop-failure", "timeout": 10 }] }
+    ],
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "marshal-shim claude-hook prompt-submit", "timeout": 10 }] }
     ],

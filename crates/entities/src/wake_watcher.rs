@@ -51,6 +51,11 @@ impl WakeWatcher {
 /// Whether a message would wake a session, as far as Marshal can tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeState {
+    /// Observed (MAR-165): its last turn ended on its usage limit, through
+    /// Claude Code's `StopFailure` hook, and it hasn't run since. It runs
+    /// nothing until its usage resets and Claude Code continues it, or its
+    /// operator prompts it, so a waiter it still holds can't wake it.
+    Limited,
     /// Observed: the daemon has a current waiter for this session.
     Waiting,
     /// Declared: the session says it has a live channel. Not observed.
@@ -70,6 +75,7 @@ pub enum WakeState {
 impl WakeState {
     pub fn as_str(self) -> &'static str {
         match self {
+            WakeState::Limited => "limited",
             WakeState::Waiting => "waiting",
             WakeState::Channel => "channel",
             WakeState::Unreachable => "unreachable",
@@ -81,6 +87,9 @@ impl WakeState {
 
 /// Work out a session's wake state. Pure, so each reader gets the same answer.
 pub fn wake_state(session: &Session, watchers: &[Arc<WakeWatcher>], now_ms: i64) -> WakeState {
+    if session.usage_limited_at.is_some() {
+        return WakeState::Limited;
+    }
     let waiting = watchers
         .iter()
         .any(|w| w.session() == session.id.0.as_ref() && w.until > now_ms);
@@ -133,6 +142,8 @@ mod tests {
             last_heard_at: None,
             harness: None,
             identity: None,
+            usage_limited_at: None,
+            usage_limited_until: None,
         }
     }
 
@@ -150,6 +161,18 @@ mod tests {
             until,
             session_id: Some(crate::SessionId(Arc::from(session))),
         })
+    }
+
+    #[test]
+    fn a_session_parked_on_its_usage_limit_is_limited_whatever_else_it_holds() {
+        let mut s = session("s");
+        s.usage_limited_at = Some(1);
+        s.activity = Some("busy".into());
+        let held = [watcher("s", i64::MAX)];
+        assert_eq!(wake_state(&s, &held, 0), WakeState::Limited);
+        assert_eq!(WakeState::Limited.as_str(), "limited");
+        s.usage_limited_at = None;
+        assert_eq!(wake_state(&s, &held, 0), WakeState::Waiting);
     }
 
     #[test]

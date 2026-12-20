@@ -129,6 +129,14 @@ fn run_hook(args: &[&str], base: &str) -> String {
 }
 
 fn run_hook_with_agent(args: &[&str], base: &str, agent: Option<&str>) -> String {
+    run_hook_with(args, base, agent, HOOK_INPUT)
+}
+
+/// A `StopFailure` hook's input for a rate limit (MAR-165), as Claude Code's
+/// hooks reference shapes it, with the transcripts' message.
+const STOP_FAILURE_INPUT: &str = r#"{"session_id":"itest-claude","cwd":"/tmp/proj","hook_event_name":"StopFailure","error":"rate_limit","error_details":"429 Too Many Requests","last_assistant_message":"You've hit your weekly limit · resets Dec 20, 8am (America/New_York)"}"#;
+
+fn run_hook_with(args: &[&str], base: &str, agent: Option<&str>, input: &str) -> String {
     let mut command = support::shim(support::shared_home());
     command.env_remove("MARSHAL_AGENT_ID");
     if let Some(agent) = agent {
@@ -146,7 +154,7 @@ fn run_hook_with_agent(args: &[&str], base: &str, agent: Option<&str>) -> String
         .stdin
         .take()
         .unwrap()
-        .write_all(HOOK_INPUT.as_bytes())
+        .write_all(input.as_bytes())
         .unwrap();
     let out = output_within(child, EXIT_WITHIN);
     assert!(out.status.success(), "claude-hook must exit 0");
@@ -262,6 +270,26 @@ fn shipped_hooks_answer_for_the_event_they_are_registered_under() {
                 if args.get(1) == Some(&"wait") {
                     assert_eq!(hook["asyncRewake"], true, "{event}: {command}");
                     waiter_events.push(event.as_str());
+                    continue;
+                }
+                // StopFailure (MAR-165) tells the daemon the session is parked
+                // on its usage limit, and gives Claude nothing back (Claude
+                // Code ignores its output anyway).
+                if args.get(1) == Some(&"stop-failure") {
+                    assert_eq!(event, "StopFailure", "{command}");
+                    assert_eq!(group["matcher"], "rate_limit", "{event}: {command}");
+                    let (base, seen) = fake_hook_listener("");
+                    let stdout = run_hook_with(&args, &base, None, STOP_FAILURE_INPUT);
+                    assert!(stdout.is_empty(), "{stdout:?}");
+                    let seen = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(
+                        seen.request_line.starts_with("POST /hook/stop-failure"),
+                        "{}",
+                        seen.request_line
+                    );
+                    let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+                    assert_eq!(body["session_id"], "itest-claude");
+                    assert_eq!(body["error"], "rate_limit");
                     continue;
                 }
                 // SessionEnd removes the session and gives Claude nothing back:

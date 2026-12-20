@@ -117,6 +117,8 @@ fn session(cwd: &str) -> Session {
         last_heard_at: None,
         harness: Some("claude".into()),
         identity: None,
+        usage_limited_at: None,
+        usage_limited_until: None,
     }
 }
 

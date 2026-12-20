@@ -201,6 +201,8 @@ fn session(id: &str, pid: u32) -> Session {
         last_heard_at: None,
         harness: None,
         identity: None,
+        usage_limited_at: None,
+        usage_limited_until: None,
     }
 }
 

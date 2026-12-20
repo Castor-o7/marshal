@@ -211,6 +211,18 @@ pub fn wait_hook(base_override: Option<&str>) {
         return;
     }
     let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
+    // Stop runs only for a turn the API answered, so a usage limit has
+    // lifted (MAR-165). Said before the lock, since a waiter may already
+    // hold it. A daemon before MAR-165 answers 404, which changes nothing.
+    if v.get("hook_event_name").and_then(|e| e.as_str()) == Some("Stop") {
+        let body = serde_json::json!({ "session_id": sid }).to_string();
+        let _ = http_post_why(
+            &resolve_base(base_override),
+            "/hook/turn-ended",
+            &body,
+            Instant::now() + TURN_ENDED_WAIT,
+        );
+    }
     let parent = parent_pid();
     let deadline = Instant::now() + lock_wait();
     let Some(_lock) = acquire_waiter_lock(sid, deadline, parent) else {
@@ -256,6 +268,143 @@ pub fn wait_hook(base_override: Option<&str>) {
     {
         eprintln!("{line}");
     }
+}
+
+/// How long a Stop-started waiter spends telling the daemon the turn ended.
+const TURN_ENDED_WAIT: Duration = Duration::from_secs(2);
+
+/// How much of the hook's error message goes to the daemon.
+const STOP_FAILURE_MESSAGE_CHARS: usize = 500;
+
+/// `marshal-shim claude-hook stop-failure` (MAR-165): Claude Code's
+/// `StopFailure` hook, which runs instead of Stop when a turn ends on an API
+/// error. On `rate_limit` the session is parked on its usage limit: Stop
+/// didn't run, so no waiter is armed, and a wake that arrives is queued and
+/// not run. Tell the daemon, with the reset time when the message names one
+/// in this machine's time zone, so sends say so and the waiter holds the
+/// session's mail. Any other error, or no session, is left alone.
+///
+/// The input has the common fields plus `error`, `error_details` and
+/// `last_assistant_message`, "the API error string itself" (Claude Code's
+/// hooks reference). The transcripts' rate-limit lines read "You've hit your
+/// weekly limit · resets Dec 20, 8am (America/New_York)"; the daemon logs
+/// what actually arrives.
+pub fn stop_failure_hook(base_override: Option<&str>) {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let v: serde_json::Value =
+        serde_json::from_str(input.trim()).unwrap_or(serde_json::Value::Null);
+    let Some(body) = stop_failure_body(&v, chrono::Local::now(), local_zone().as_deref()) else {
+        return;
+    };
+    let base = resolve_base(base_override);
+    let deadline = Instant::now() + Harness::Claude.timeout();
+    if let Err(failure @ PostFailure::Status(401 | 403)) =
+        http_post_why(&base, "/hook/stop-failure", &body.to_string(), deadline)
+    {
+        eprintln!("marshal-shim: {failure}");
+    }
+}
+
+/// What `stop-failure` sends the daemon for this hook input, or `None` when
+/// there's nothing to say: no session, or an error other than a rate limit.
+pub(crate) fn stop_failure_body<Tz: chrono::TimeZone>(
+    v: &serde_json::Value,
+    now: chrono::DateTime<Tz>,
+    zone: Option<&str>,
+) -> Option<serde_json::Value> {
+    let field = |name: &str| v.get(name).and_then(|s| s.as_str()).unwrap_or("");
+    let sid = field("session_id");
+    if sid.is_empty() || field("error") != "rate_limit" {
+        return None;
+    }
+    let message: String = field("last_assistant_message")
+        .chars()
+        .take(STOP_FAILURE_MESSAGE_CHARS)
+        .collect();
+    let until = [message.as_str(), field("error_details")]
+        .into_iter()
+        .find_map(|text| reset_time(text, now.clone(), zone?));
+    Some(serde_json::json!({
+        "session_id": sid,
+        "error": "rate_limit",
+        "error_details": field("error_details"),
+        "last_assistant_message": message,
+        "until": until,
+    }))
+}
+
+/// This machine's IANA time zone, such as `America/New_York`.
+fn local_zone() -> Option<String> {
+    iana_time_zone::get_timezone().ok()
+}
+
+/// When a usage limit resets, from Claude Code's message: "… · resets 2:50pm
+/// (America/New_York)" or "… · resets Dec 20, 8am (America/New_York)", as
+/// epoch millis. Only a time in this machine's own zone (`zone`, the IANA name
+/// of `now`'s zone) is read: the shim has no zone database to convert another. A time without a date is the
+/// next one after `now`; a date without a year is this year's, or next
+/// year's once it's more than a day past.
+pub(crate) fn reset_time<Tz: chrono::TimeZone>(
+    text: &str,
+    now: chrono::DateTime<Tz>,
+    zone: &str,
+) -> Option<i64> {
+    use chrono::{Datelike, NaiveDate, NaiveTime};
+    let rest = text.split("resets ").nth(1)?;
+    let (when, tail) = rest.split_once(" (")?;
+    if tail.split(')').next()? != zone {
+        return None;
+    }
+    let (date, time) = match when.split_once(", ") {
+        Some((date, time)) => (Some(date.trim()), time.trim()),
+        None => (None, when.trim()),
+    };
+    let time = time.to_ascii_lowercase();
+    let (clock, pm) = if let Some(c) = time.strip_suffix("pm") {
+        (c, true)
+    } else {
+        (time.strip_suffix("am")?, false)
+    };
+    let (hour, minute) = match clock.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
+        None => (clock.parse::<u32>().ok()?, 0),
+    };
+    if !(1..=12).contains(&hour) {
+        return None;
+    }
+    let hour = hour % 12 + if pm { 12 } else { 0 };
+    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+    let tz = now.timezone();
+    let at = |day: NaiveDate| tz.from_local_datetime(&day.and_time(time)).earliest();
+    let reset = match date {
+        Some(date) => {
+            let (month, day) = date.split_once(' ')?;
+            const MONTHS: [&str; 12] = [
+                "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            ];
+            let month = MONTHS
+                .iter()
+                .position(|m| month.to_ascii_lowercase().starts_with(m))?;
+            let day: u32 = day.parse().ok()?;
+            let month = u32::try_from(month).ok()? + 1;
+            let this_year = at(NaiveDate::from_ymd_opt(now.year(), month, day)?)?;
+            if this_year < now.clone() - chrono::Duration::days(1) {
+                at(NaiveDate::from_ymd_opt(now.year() + 1, month, day)?)?
+            } else {
+                this_year
+            }
+        }
+        None => {
+            let today = at(now.date_naive())?;
+            if today > now {
+                today
+            } else {
+                at(now.date_naive().succ_opt()?)?
+            }
+        }
+    };
+    Some(reset.timestamp_millis())
 }
 
 /// The hook waiter's diagnostics, held until it exits. Claude shows the agent a
@@ -1658,5 +1807,104 @@ mod tests {
         assert_eq!(legacy_base("http://127.0.0.1:7155"), None);
         assert_eq!(legacy_base("http://127.0.0.1:6156"), None);
         assert_eq!(legacy_base("http://marshal.example"), None);
+    }
+
+    /// New York in December, for reading reset times without depending on
+    /// the zone of the machine running the tests (MAR-165).
+    fn new_york_december() -> chrono::FixedOffset {
+        chrono::FixedOffset::west_opt(5 * 3600).unwrap()
+    }
+
+    fn ny(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> chrono::DateTime<chrono::FixedOffset> {
+        use chrono::TimeZone;
+        new_york_december()
+            .with_ymd_and_hms(y, mo, d, h, mi, 0)
+            .unwrap()
+    }
+
+    const NY: &str = "America/New_York";
+
+    #[test]
+    fn the_reset_times_in_the_transcripts_read_in_the_agents_own_zone() {
+        // chipper-chipmunk, 12-18 23:42Z (18:42 New York): the weekly limit.
+        let weekly = "You've hit your weekly limit · resets Dec 20, 8am (America/New_York)";
+        assert_eq!(
+            super::reset_time(weekly, ny(2026, 12, 18, 18, 42), NY),
+            Some(ny(2026, 12, 20, 8, 0).timestamp_millis())
+        );
+        // sparkling-pronghorn, 12-18 16:48Z (11:48 New York): the 5-hour limit,
+        // a time without a date, so the next one.
+        let five_hour = "You've hit your 5-hour limit · resets 2:50pm (America/New_York)";
+        assert_eq!(
+            super::reset_time(five_hour, ny(2026, 12, 18, 11, 48), NY),
+            Some(ny(2026, 12, 18, 14, 50).timestamp_millis())
+        );
+        // Read after 2:50pm, the same words mean tomorrow's.
+        assert_eq!(
+            super::reset_time(five_hour, ny(2026, 12, 18, 15, 0), NY),
+            Some(ny(2026, 12, 19, 14, 50).timestamp_millis())
+        );
+        // A date that has passed is next year's.
+        let january = "You've hit your weekly limit · resets Jan 2, 9am (America/New_York)";
+        assert_eq!(
+            super::reset_time(january, ny(2026, 12, 30, 9, 0), NY),
+            Some(ny(2027, 1, 2, 9, 0).timestamp_millis())
+        );
+    }
+
+    #[test]
+    fn a_reset_in_another_zone_or_without_one_isnt_guessed() {
+        let now = ny(2026, 12, 18, 18, 42);
+        let weekly = "You've hit your weekly limit · resets Dec 20, 8am (America/New_York)";
+        assert_eq!(super::reset_time(weekly, now, "Europe/Berlin"), None);
+        assert_eq!(
+            super::reset_time("You've hit your weekly limit · resets Dec 20, 8am", now, NY),
+            None
+        );
+        assert_eq!(
+            super::reset_time("API Error: Rate limit reached", now, NY),
+            None
+        );
+        assert_eq!(
+            super::reset_time("resets 13pm (America/New_York)", now, NY),
+            None
+        );
+    }
+
+    /// A `StopFailure` hook input shaped like the docs' and carrying the
+    /// transcripts' message (the session id, cwd and path are made up).
+    fn stop_failure_input(error: &str) -> serde_json::Value {
+        serde_json::json!({
+            "session_id": "00000000-0000-4000-8000-000000000165",
+            "transcript_path": "/home/someone/.claude/projects/-work/00000000-0000-4000-8000-000000000165.jsonl",
+            "cwd": "/work",
+            "permission_mode": "default",
+            "hook_event_name": "StopFailure",
+            "error": error,
+            "error_details": "429 Too Many Requests",
+            "last_assistant_message": "You've hit your weekly limit · resets Dec 20, 8am (America/New_York)",
+        })
+    }
+
+    #[test]
+    fn a_rate_limit_stop_failure_tells_the_daemon_when_it_resets() {
+        let now = ny(2026, 12, 18, 18, 42);
+        let body = super::stop_failure_body(&stop_failure_input("rate_limit"), now, Some(NY))
+            .expect("a rate limit is reported");
+        assert_eq!(body["session_id"], "00000000-0000-4000-8000-000000000165");
+        assert_eq!(body["error"], "rate_limit");
+        assert_eq!(body["until"], ny(2026, 12, 20, 8, 0).timestamp_millis());
+        // Another zone: reported, without a reset time.
+        let elsewhere =
+            super::stop_failure_body(&stop_failure_input("rate_limit"), now, Some("Asia/Tokyo"))
+                .unwrap();
+        assert!(elsewhere["until"].is_null());
+        // Any other API error isn't a usage limit.
+        assert!(
+            super::stop_failure_body(&stop_failure_input("server_error"), now, Some(NY)).is_none()
+        );
+        let mut no_session = stop_failure_input("rate_limit");
+        no_session["session_id"] = serde_json::json!("");
+        assert!(super::stop_failure_body(&no_session, now, Some(NY)).is_none());
     }
 }

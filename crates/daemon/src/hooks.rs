@@ -259,6 +259,8 @@ pub fn dispatch(
         "/hook/session-start" => Some(handle_session_start(query, body, ctx)),
         "/hook/prompt-submit" => Some(handle_prompt_submit(query, body, ctx)),
         "/hook/session-end" => Some(handle_session_end(body, ctx)),
+        "/hook/stop-failure" => Some(handle_stop_failure(body, ctx)),
+        "/hook/turn-ended" => Some(handle_turn_ended(body, ctx)),
         "/hook/ack" => Some(handle_ack(body, ctx)),
         "/hook/offers" => Some(handle_offers(body, ctx)),
         "/hook/bridge-watch" => Some(handle_bridge_watch(body, ctx)),
@@ -704,6 +706,8 @@ fn register_hook_session_unchecked(
                     last_heard_at: None,
                     harness,
                     identity,
+                    usage_limited_at: None,
+                    usage_limited_until: None,
                 }
             }
         });
@@ -739,6 +743,8 @@ fn handle_prompt_submit(query: &str, body: &[u8], ctx: &Arc<MykoServerContext>) 
         Ok(Some(pair)) => pair,
     };
 
+    // A prompt or a tool call means the session runs again (MAR-165).
+    clear_usage_limit(&cmd_ctx, &sid);
     let (inbox, ids) = surface_unread(&cmd_ctx, &sid);
     // MUS-3: a session that took a predecessor's nickname over after it
     // registered is told once, here, since its session block named the old one.
@@ -880,12 +886,118 @@ pub(crate) fn end_all_waits(cmd_ctx: &CommandContext, sid: &str) {
 /// unread; otherwise the same `<marshal_inbox>` block the prompt hook would
 /// surface, with its ack deferred until the response is written.
 pub fn poll_wait(cmd_ctx: &CommandContext, sid: &str) -> Option<HookOutcome> {
+    // A session parked on its usage limit queues a wake and never runs it, and
+    // the waiter is one-shot: delivering would spend it and leave the mail
+    // offered and unread (MAR-165). Hold it back, unoffered, for the first
+    // hook once the session runs again.
+    if usage_limited(cmd_ctx, sid) {
+        return None;
+    }
     let (inbox, ids) = surface_unread(cmd_ctx, sid);
     (!ids.is_empty()).then(|| HookOutcome {
         body: inbox,
         deferred_ack: Some((SessionId(Arc::from(sid)), ids)),
         status: 200,
     })
+}
+
+/// Whether `sid`'s last turn ended on its usage limit and it hasn't run since
+/// (MAR-165).
+fn usage_limited(cmd_ctx: &CommandContext, sid: &str) -> bool {
+    cmd_ctx
+        .exec_query(marshal_entities::GetAllSessions {})
+        .ok()
+        .and_then(|all| {
+            all.iter()
+                .find(|s| s.id.0.as_ref() == sid)
+                .map(|s| s.usage_limited_at.is_some())
+        })
+        .unwrap_or(false)
+}
+
+/// The session runs again: drop its usage limit (MAR-165). Written only when
+/// one is set, under the Session write lock.
+fn clear_usage_limit(cmd_ctx: &CommandContext, sid: &str) {
+    let id = SessionId(Arc::from(sid));
+    let cleared = marshal_entities::update_session(cmd_ctx, &id, |row| {
+        row.usage_limited_at.is_some().then(|| Session {
+            usage_limited_at: None,
+            usage_limited_until: None,
+            ..row.clone()
+        })
+    });
+    if let Err(e) = cleared {
+        log::warn!("[hook] {sid}: clearing its usage limit failed: {e:?}");
+    }
+}
+
+/// How much of a `StopFailure` hook's message the log keeps.
+const STOP_FAILURE_LOGGED_CHARS: usize = 200;
+
+/// `/hook/stop-failure` (MAR-165): Claude Code ran `StopFailure` instead of
+/// Stop because the turn ended on an API error. On `rate_limit` the session
+/// is parked on its usage limit: it won't run a queued wake, and no waiter was
+/// armed. Record that, with the reset time when the shim could read one, so
+/// sends say so and the waiter holds its mail back. The hook's own fields are
+/// logged, since what Claude Code puts in them has been read only from its
+/// docs and the transcripts' error lines.
+fn handle_stop_failure(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome {
+    let Some(body) = parse_body(body) else {
+        return HookOutcome::text(String::new());
+    };
+    let Some(sid) = body.get("session_id").and_then(|v| v.as_str()) else {
+        return HookOutcome::text(String::new());
+    };
+    if let Some(refused) = must_own(sid) {
+        return refused;
+    }
+    let field = |name: &str| body.get(name).and_then(|v| v.as_str()).unwrap_or("");
+    let error = field("error");
+    let message: String = field("last_assistant_message")
+        .chars()
+        .take(STOP_FAILURE_LOGGED_CHARS)
+        .collect();
+    let until = body.get("until").and_then(serde_json::Value::as_i64);
+    log::info!(
+        "[hook] {sid}: its turn ended on an API error: error={error:?} details={:?} message={message:?} until={until:?}",
+        field("error_details")
+    );
+    if error != "rate_limit" {
+        return HookOutcome::text(String::new());
+    }
+    let cmd_ctx = internal_cmd_ctx(ctx);
+    let now = chrono::Utc::now().timestamp_millis();
+    let id = SessionId(Arc::from(sid));
+    let marked = marshal_entities::update_session(&cmd_ctx, &id, |row| {
+        Some(Session {
+            usage_limited_at: row.usage_limited_at.or(Some(now)),
+            usage_limited_until: until.or(row.usage_limited_until),
+            ..row.clone()
+        })
+    });
+    match marked {
+        Ok(true) => {}
+        Ok(false) => log::info!("[hook] {sid}: no session to mark as usage-limited"),
+        Err(e) => log::warn!("[hook] {sid}: marking it usage-limited failed: {e:?}"),
+    }
+    HookOutcome::text(String::new())
+}
+
+/// `/hook/turn-ended` (MAR-165): the shim's waiter, started by Claude Code's
+/// Stop hook, says a turn finished, which Stop only runs for when the API
+/// answered. So a usage limit has lifted.
+fn handle_turn_ended(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome {
+    let Some(body) = parse_body(body) else {
+        return HookOutcome::text(String::new());
+    };
+    let Some(sid) = body.get("session_id").and_then(|v| v.as_str()) else {
+        return HookOutcome::text(String::new());
+    };
+    if let Some(refused) = must_own(sid) {
+        return refused;
+    }
+    clear_usage_limit(&internal_cmd_ctx(ctx), sid);
+    HookOutcome::text(String::new())
 }
 
 fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome {
@@ -928,6 +1040,8 @@ fn handle_session_end(body: &[u8], ctx: &Arc<MykoServerContext>) -> HookOutcome 
         last_heard_at: None,
         harness: None,
         identity: None,
+        usage_limited_at: None,
+        usage_limited_until: None,
     };
     // Under the Session write lock (MAR-136): a setter can't put it back.
     let deleted = {
