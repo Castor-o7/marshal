@@ -949,12 +949,18 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   under auth just doesn't appear, and only the journal says why. `SessionBinding` tallies its
   refusals per principal and kind (MAR-147's raw Session writes, MAR-155's writes to a session not
   held), and the cleanup sweep writes them as daemon-owned `Refusal` rows, each at most once a
-  minute. `marshal-shim roster` lists them as `refused_last_hour` (`null` from an older daemon), and
+  minute. `marshal-shim roster` lists them as `refused_last_hour` (`[]` from an older daemon: MAR-163), and
   the TUI's header notes the latest two. Every field is the daemon's own: the principal as it names
   it (`unpaired` for no principal), fixed kind and advice strings, no session id. Bounded at 1024
   pairs, gone an hour after their last refusal, possibly forgotten by a restart; none in plain mode.
   A client check of its own row was weighed and left: the clients refused are old builds that can't
   gain one.
+- [ ] **MAR-163: The roster says `[]` means none, or a daemon too old to say.** MAR-160 said
+  `refused_last_hour` reads `null` from an older daemon. The mixed-version probe (ec4e464d's daemon,
+  main's shim) found otherwise: the old daemon answers `GetAllRefusals` with an empty, ready set, so
+  the roster shows `[]`, which looks like "nothing refused". Done when the roster reader's comments,
+  the threat model and MAR-160's entry say that `[]` means none, or a daemon too old to say, and
+  `null` only that no answer came within the grace. Wording only; no behaviour changes.
 - [ ] **MAR-145: Who holds each session survives a daemon restart.** From the 12-18 TLS and pairing rehearsal,
   which showed MAR-83's gap happening: after a restart, before a parked remote session's next hook, a host
   session posing as it was accepted, and the owner's own hook was then refused. lucid-stag made it a blocker for
