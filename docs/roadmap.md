@@ -1056,3 +1056,26 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   path part without `.git` is the project; with no such remote the folder's name stays; a fork reads as its own
   repository's name (the upstream's, unless the fork was renamed); tested on a real clone in a team-named folder,
   with an upstream remote, a fork and a renamed fork, and on the URL forms git takes.
+- [ ] **MAR-166: A send whose reply never came is sent once more on the next connection, and is one message.** On 12-20
+  a Mac slept 6 s after one of its agents sent a message. The daemon stored it in 2.5 s, but its reply died with the
+  connection, which the daemon's kernel dropped 16 minutes later. When the Mac woke, the shim's 10 s had run out. The
+  clock wasn't to blame: Rust's `Instant` on macOS stops during sleep, so the 10 s were time awake. The shim said
+  "daemon unresponsive", and the agent resent with new text, making a second copy. Done when: a `send_message` that times
+  out, or whose reply handler is dropped, waits up to 5 s for the shim's next connection. That is one seen to come up
+  after being seen down, or the same one at the limit. It then waits for the session's registration and sends once
+  more with the same idempotency key and body. The daemon answers a keyed send it already stored with that message, so
+  this is one message and a real result either way. The output's `resent` says why, how long it waited, the limit and
+  whether the connection was new. Only if no connection comes back, or the resend also gets no reply or is refused,
+  does it say "result unknown: it may already have been sent", naming the key and that a resend with it can't make a
+  second copy. That text is never an unbound refusal, which would make the write run again under a new key. The
+  timeout no longer says "daemon unresponsive". `broadcast` carries no key, so it isn't resent: a lost reply says the
+  result is unknown, that a resend can duplicate, and to look in `marshal://messages?room=…&sent=true` first.
+  `join_room`, `leave_room` and `ack_messages` set state, so theirs says repeating is safe. `set_status` doesn't wait
+  for a reply. Tested against a real myko server through a proxy that swallows the reply and then cuts the
+  connection: one message in the store, the stored message's result returned. A resend under another key fails that
+  test with two. With the daemon shut down: the "unknown" text with the key. Not done here, upstream's: myko's client
+  pings every second and never checks for a pong, so a dead socket goes unnoticed until the kernel gives up, about
+  16 minutes. The shim could notice sooner on its own. myko sets `last_message` on every frame it receives,
+  pongs included (captured by default), so a watchdog could reconnect (`set_address(None)`, then the address
+  again) once nothing has arrived for a few seconds while pings go out. That's unbuilt and untested. The first
+  thing to check is what such a reconnect does to commands in flight.
