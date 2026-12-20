@@ -252,6 +252,29 @@ fn the_first_prompt_after_the_limit_clears_it_and_surfaces_the_mail() {
     assert_eq!(sent.recipient_usage_limited_at, None);
 }
 
+/// A shim registers its session again on every new connection: a daemon
+/// restart, a wake from sleep, a reconnect. Its row carries no limit (the
+/// daemon owns that), so the registration must not clear it.
+#[test]
+fn a_shims_registration_doesnt_clear_the_limit() {
+    let (ctx, addr) = start();
+    stop_failure(addr, "rate_limit");
+    let before = limit(&ctx);
+    assert!(before.0.is_some());
+    let mut row = recipient(&ctx);
+    row.usage_limited_at = None;
+    row.usage_limited_until = None;
+    marshal_entities::RegisterSession { session: row }
+        .execute(cmd_ctx(&ctx))
+        .expect("re-register");
+    assert_eq!(
+        limit(&ctx),
+        before,
+        "the shim's registration cleared the limit"
+    );
+    assert_eq!(wake(&ctx), WakeState::Limited);
+}
+
 #[test]
 fn only_a_rate_limit_parks_a_session() {
     let (ctx, addr) = start();

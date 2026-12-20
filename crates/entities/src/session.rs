@@ -758,7 +758,22 @@ impl myko::command::CommandHandler for RegisterSession {
         self.session.host =
             attested_host(self.session.host.take(), paired_machine(&ctx).as_deref());
         let id = self.session.id.clone();
-        update_registered_session(&ctx, &id, |_| self.session)
+        update_registered_session(&ctx, &id, |prior| {
+            let mut session = self.session;
+            keep_usage_limit(&mut session, prior);
+            session
+        })
+    }
+}
+
+/// The usage limit is the daemon's to set and clear (MAR-165), from the
+/// session's hooks. A shim registers its whole row again on every new
+/// connection (a daemon restart, a wake from sleep, a reconnect) and carries
+/// none, so a registration keeps the prior row's.
+pub fn keep_usage_limit(session: &mut Session, prior: Option<&Session>) {
+    if let Some(prior) = prior {
+        session.usage_limited_at = prior.usage_limited_at;
+        session.usage_limited_until = prior.usage_limited_until;
     }
 }
 
