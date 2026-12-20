@@ -1099,3 +1099,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   - without the watchdog, the same connection leaves "result unknown";
   - a daemon answering 3 s late, and a quiet live connection, are never reconnected in 15 s, and the late one's send
     is answered first time.
+- [x] **Considered and declined (lucid-stag, 12-20): marking an operator's other sessions usage-limited when one is.**
+  From rugged-gull's second read of MAR-165: the limit is the account's, but it's marked per session, so another
+  idle session of the same operator is woken once into the limit before its own `StopFailure` marks it. Declined:
+  Marshal knows an operator and a host, not an account, and holding mail for a session that isn't actually limited
+  is worse than one wasted wake. A sibling woken into the limit marks itself, and MAR-82 re-offers the mail it
+  didn't confirm. The cheaper thing that would help, not yet built: when one of an operator's sessions is marked,
+  the roster and Rally may say "others of this operator are probably limited too", without changing delivery.
