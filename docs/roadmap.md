@@ -1000,6 +1000,18 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   test under auth of `DeleteSession` and `DeleteSessions` (it failed at the timeout before the fix) and a unit
   test of the window and its edges. myko dropping a command silently when its second check refuses is myko's,
   noted rather than changed (no new upstream PRs).
+- [x] **MAR-162: Send order is total within a millisecond.** From rugged-gull's mixed-version run (12-20): on
+  main/main a burst once read 3, 5, 4, 6. MAR-148's `(sent_at, id)` tie-break orders same-millisecond sends by id,
+  but every send through the shim carries an idempotency key, and a keyed send's id is derived from it (UUIDv5),
+  so those ties fell in hash order: exactly in a burst, where order matters most.
+  - `Message.seq` is the daemon's send sequence, stamped on every direct, room and @mention message: the larger
+    of the last plus one and the clock in microseconds, so it increases strictly within a daemon and across its
+    restarts unless the clock steps back.
+  - `send_order` and the hook inbox's merge sort by `(sent_at, seq, id)`. A row from an older daemon has no
+    `seq`, still reads, and sorts first within its millisecond.
+
+  Tested by `send_order_same_ms`: 30 keyed sends on a fixed clock, all in one millisecond, read back 1–30 unread,
+  30–1 as history, and 1–20 then 21–30 through the hook inbox. With MAR-148's `(sent_at, id)` order it fails.
 - [ ] **MAR-148: The inbox reads oldest first, in send order.** From rugged-gull's 0xF finding M4: a burst of 25 came
   back newest first and shuffled within a millisecond, the oldest five last. Josh meant "the inbox acted as a queue"
   under Muster. Done when:
