@@ -636,8 +636,12 @@ async fn send_keyed(
         )));
     }
     // A new connection has no session bound to it until the shim's
-    // registration lands; a resend before that would be refused.
-    wait_until_registered(host).await;
+    // registration lands; a resend before that would be refused. Not under
+    // Codex: the caller is named by `asSession`, and the shim's own row is a
+    // placeholder it must never register.
+    if !host.is_codex {
+        wait_until_registered(host).await;
+    }
     log::warn!(
         "[marshal-shim] send_message got no reply ({first_error}); sending it once more with the same idempotency key"
     );

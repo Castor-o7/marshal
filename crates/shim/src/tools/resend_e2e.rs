@@ -351,3 +351,92 @@ async fn with_the_daemon_gone_the_result_is_unknown_and_names_the_key() {
     );
     assert!(!text.contains("unresponsive"), "{text}");
 }
+
+/// Under Codex the shim owns no session: the caller is named by `asSession`,
+/// and the shim's own row is a placeholder. A resend goes straight on the new
+/// connection, without waiting on the placeholder's registration or sending
+/// the placeholder to the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn under_codex_the_resend_names_its_session_and_registers_no_placeholder() {
+    let (server, server_addr) = spawn_server();
+    let proxy = Proxy::start(server_addr).await;
+    // The Codex hook registers the real session; here a client of its own.
+    let (_hook_side, _bravo) = connect(server_addr, server_addr, "codex-real").await;
+
+    let client = Arc::new(MykoClient::new());
+    let host = ToolHost {
+        client: Arc::clone(&client),
+        pid: 1,
+        cwd: "/repo".into(),
+        is_codex: true,
+        session: Arc::new(Mutex::new((*tests_session("codex-placeholder")).clone())),
+        sessions_cell: client.watch_query::<GetAllSessions>(GetAllSessions {}),
+        rooms_cell: Cell::new(vec![]).lock(),
+        members_cell: Cell::new(vec![]).lock(),
+        nicknames_cell: Cell::new(vec![]).lock(),
+        wake_watchers_cell: Cell::new(vec![]).lock(),
+        clients_cell: client.watch_query::<myko::entities::client::GetAllClients>(
+            myko::entities::client::GetAllClients {},
+        ),
+    };
+    client.set_address(Some(format!("ws://{}", proxy.addr)));
+    let status = client.connection_status();
+    wait_until("the codex shim connected", Duration::from_secs(8), || {
+        matches!(status.get(), ConnectionStatus::Connected(_))
+    })
+    .await;
+
+    let wait = ReplyWait {
+        reply: Duration::from_millis(800),
+        connection: Duration::from_secs(5),
+        poll: Duration::from_millis(25),
+    };
+    let mut cmd = send_to_bravo("hello from codex", "key-codex");
+    cmd.as_session = Some(SessionId(Arc::from("codex-real")));
+    proxy.swallow.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    let ctx = server.ctx.clone();
+    let cutter = async {
+        wait_until("the daemon stored the send", Duration::from_secs(5), || {
+            messages(&ctx).len() == 1
+        })
+        .await;
+        let past_reply = wait.reply + Duration::from_millis(200);
+        tokio::time::sleep(past_reply.saturating_sub(started.elapsed())).await;
+        proxy.swallow.store(false, Ordering::SeqCst);
+        proxy.cut();
+    };
+    let (sent, ()) = tokio::join!(send_keyed(&host, &cmd, "key-codex", wait), cutter);
+
+    let (result, resent) = sent.expect("a real result after one resend");
+    assert!(resent.is_some_and(|r| r.wait.new_connection));
+    // Not held for the placeholder's registration (5 s).
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    let stored = messages(&server.ctx);
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(result.message_id, stored[0].id);
+    assert_eq!(stored[0].from_session_id.0.as_ref(), "codex-real");
+    let rows = ctx
+        .registry
+        .get(Session::ENTITY_NAME_STATIC)
+        .map(|store| {
+            store
+                .entries()
+                .materialize()
+                .get()
+                .iter()
+                .filter_map(|(_, item)| myko::utils::downcast_item::<Session>(item))
+                .map(|s| s.id.0.to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    assert!(
+        !rows.iter().any(|id| id == "codex-placeholder"),
+        "the placeholder was registered: {rows:?}"
+    );
+    server.shutdown();
+}
