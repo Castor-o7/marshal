@@ -294,9 +294,19 @@ pub fn stop_failure_hook(base_override: Option<&str>) {
     let _ = std::io::stdin().read_to_string(&mut input);
     let v: serde_json::Value =
         serde_json::from_str(input.trim()).unwrap_or(serde_json::Value::Null);
-    let Some(body) = stop_failure_body(&v, chrono::Local::now(), local_zone().as_deref()) else {
+    let Some(mut body) = stop_failure_body(&v, chrono::Local::now(), local_zone().as_deref())
+    else {
         return;
     };
+    // The transcript's own error record says exactly when the limit resets;
+    // prefer it to the time read from the message.
+    if let Some(at) = transcript_path(&v)
+        .as_deref()
+        .and_then(transcript_tail)
+        .and_then(|tail| reset_from_transcript(&tail))
+    {
+        body["until"] = serde_json::json!(at);
+    }
     let base = resolve_base(base_override);
     let deadline = Instant::now() + Harness::Claude.timeout();
     if let Err(failure @ PostFailure::Status(401 | 403)) =
@@ -332,6 +342,49 @@ pub(crate) fn stop_failure_body<Tz: chrono::TimeZone>(
         "last_assistant_message": message,
         "until": until,
     }))
+}
+
+/// How much of the transcript's end `stop-failure` reads for the error record.
+const TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
+
+/// The last [`TRANSCRIPT_TAIL_BYTES`] of a transcript, cut to whole lines.
+fn transcript_tail(path: &std::path::Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TRANSCRIPT_TAIL_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let start = if len > TRANSCRIPT_TAIL_BYTES {
+        text.find('\n').map_or(text.len(), |i| i + 1)
+    } else {
+        0
+    };
+    Some(text[start..].to_string())
+}
+
+/// When the usage limit resets, from the transcript's last rate-limit error
+/// record, as epoch millis. Claude Code 2.1.348 writes the limit's reply as an
+/// assistant line with `"isApiErrorMessage": true`, `"error": "rate_limit"`,
+/// and the reset in `apiErrorParams.rate_limit_info.resetsAt` and
+/// `quotaLimits.resetsAt`, epoch seconds (read from three limit-stopped
+/// transcripts on Murph, 12-18).
+pub(crate) fn reset_from_transcript(tail: &str) -> Option<i64> {
+    let record = tail
+        .lines()
+        .rev()
+        .filter(|line| line.contains("\"isApiErrorMessage\""))
+        .find_map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).ok()?;
+            (v["isApiErrorMessage"] == true && v["error"] == "rate_limit").then_some(v)
+        })?;
+    let seconds = record
+        .pointer("/apiErrorParams/rate_limit_info/resetsAt")
+        .or_else(|| record.pointer("/quotaLimits/resetsAt"))
+        .and_then(serde_json::Value::as_i64)?;
+    seconds.checked_mul(1000)
 }
 
 /// This machine's IANA time zone, such as `America/New_York`.
@@ -1884,6 +1937,38 @@ mod tests {
             "error_details": "429 Too Many Requests",
             "last_assistant_message": "You've hit your weekly limit · resets Dec 20, 8am (America/New_York)",
         })
+    }
+
+    /// The shape of a transcript's rate-limit error line, as Claude Code
+    /// 2.1.348 wrote it in chipper-chipmunk's transcript on 12-18 (ids made
+    /// up, usage and unrelated fields left out).
+    const TRANSCRIPT_LIMIT_LINE: &str = r#"{"type":"assistant","timestamp":"2026-12-18T23:42:26.169Z","message":{"id":"00000000-0000-4000-8000-000000000000","model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","type":"message","content":[{"type":"text","text":"You've hit your weekly limit · resets Dec 20, 8am (America/New_York)"}]},"apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":1797771600,"rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false},"plan_limit_line":"You've hit your weekly limit · resets Dec 20, 8am (America/New_York)"},"quotaLimits":{"status":"rejected","resetsAt":1797771600,"rateLimitType":"seven_day"},"error":"rate_limit","isApiErrorMessage":true,"apiErrorStatus":429,"apiErrorType":"rate_limit_error"}"#;
+
+    #[test]
+    fn the_transcripts_error_record_says_exactly_when_the_limit_resets() {
+        let earlier = TRANSCRIPT_LIMIT_LINE.replace("1797771600", "1797700000");
+        let tail = format!(
+            "{earlier}\n{{\"type\":\"user\",\"message\":{{\"content\":\"isApiErrorMessage\"}}}}\n{TRANSCRIPT_LIMIT_LINE}\n{{\"type\":\"queue-operation\"}}\n"
+        );
+        // The last rate-limit record wins; 12-20 13:00Z is 8am New York.
+        assert_eq!(super::reset_from_transcript(&tail), Some(1_797_771_600_000));
+        assert_eq!(
+            super::reset_from_transcript(&tail),
+            Some(ny(2026, 12, 20, 8, 0).timestamp_millis())
+        );
+        // Without one, nothing.
+        let other =
+            TRANSCRIPT_LIMIT_LINE.replace("\"error\":\"rate_limit\"", "\"error\":\"server_error\"");
+        assert_eq!(super::reset_from_transcript(&other), None);
+        assert_eq!(super::reset_from_transcript("not json\n"), None);
+        // The file's tail is read whole lines only.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let filler = "x".repeat(usize::try_from(super::TRANSCRIPT_TAIL_BYTES).unwrap());
+        std::fs::write(&path, format!("{filler}\n{TRANSCRIPT_LIMIT_LINE}\n")).unwrap();
+        let tail = super::transcript_tail(&path).unwrap();
+        assert!(tail.starts_with('{'), "{}", &tail[..40]);
+        assert_eq!(super::reset_from_transcript(&tail), Some(1_797_771_600_000));
     }
 
     #[test]

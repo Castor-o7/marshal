@@ -490,8 +490,10 @@ handshake came back. Then check, in order:
 A Claude session whose last turn ended on its usage limit shows `wake: "limited"` on the roster, with
 `usage_limited: {since, until}` (MAR-165). Claude Code runs its `StopFailure` hook instead of Stop for such
 a turn, so no waiter is armed, and a session parked on the limit queues a wake without running it. The
-shim's `claude-hook stop-failure` tells the daemon, with the reset time when the message names one in the
-agent's own time zone. Until the session runs again (a prompt, a tool call, or a turn that ends with Stop),
+shim's `claude-hook stop-failure` tells the daemon, with the reset time: the transcript's last rate-limit
+record's `resetsAt`, or else the message's "resets …" when it's in the agent's own time zone. A machine that
+takes its hooks from `~/.claude/settings.json` rather than the plugin needs the `StopFailure` entry there
+too (see the plugin's README); `marshal-shim doctor` reports it missing. Until the session runs again (a prompt, a tool call, or a turn that ends with Stop),
 a send to it says `reaches: "limited"` with `limited_until` and a `next_step`, and its waiter holds the mail
 back, unoffered, for the first hook after. Codex has no `StopFailure`, so a Codex session is never marked
 limited and its sends say what they said before. The daemon logs each `StopFailure` it's told of, error and
