@@ -249,6 +249,13 @@ impl CommandHandler for SendMessage {
                     }
                     // Already stored, and delivered or waiting in the inbox. What
                     // happened to its live push wasn't recorded, so don't claim any.
+                    // Whether its recipient is parked on its usage limit is current
+                    // state, so say it as the first try did (MAR-165): a resend after
+                    // a lost reply (MAR-166) answers here.
+                    let limited = first
+                        .to_session_id
+                        .as_ref()
+                        .and_then(|to| sessions.iter().find(|s| &s.id == to));
                     return Ok(SendMessageResult {
                         message_id: first.id.clone(),
                         to_session_id: first
@@ -260,8 +267,8 @@ impl CommandHandler for SendMessage {
                         wake: WakeStatus::Unobserved,
                         delivered_live: false,
                         recipient_heard_at: None,
-                        recipient_usage_limited_at: None,
-                        recipient_usage_limited_until: None,
+                        recipient_usage_limited_at: limited.and_then(|s| s.usage_limited_at),
+                        recipient_usage_limited_until: limited.and_then(|s| s.usage_limited_until),
                     });
                 }
                 Some(guard)

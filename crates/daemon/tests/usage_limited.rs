@@ -225,6 +225,25 @@ fn a_limited_session_is_said_so_and_its_mail_waits_unoffered_until_it_runs() {
     );
     assert!(daemon::hooks::offered_ids(&Arc::new(ctx.clone()), "recipient").is_empty());
 
+    // A keyed resend that finds the first copy says so too (MAR-166's
+    // resend after a lost reply answers from the stored copy).
+    let keyed = || {
+        SendMessage {
+            response_required: false,
+            to_session_id: SessionId(Arc::from("recipient")),
+            body: "keyed;".into(),
+            as_session: None,
+            idempotency_key: Some("k-limited".into()),
+        }
+        .execute(cmd_ctx(&ctx))
+        .expect("keyed send")
+    };
+    let first = keyed();
+    let again = keyed();
+    assert_eq!(again.message_id, first.message_id);
+    assert_eq!(again.recipient_usage_limited_at, since);
+    assert_eq!(again.recipient_usage_limited_until, Some(RESETS_AT));
+
     // A second limit error doesn't move when it started.
     stop_failure(addr, "rate_limit");
     assert_eq!(limit(&ctx).0, since);
