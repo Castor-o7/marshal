@@ -1012,6 +1012,8 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
     Session write lock, and logs the hook's fields.
   - While it's set: the roster's `wake` is `limited` and `usage_limited` is `{since, until}`; a send says
     `reaches: "limited"`, `limited_until`, and a `next_step`; the waiter holds the session's mail, unoffered.
+  - Once `limited_until` has passed and the mark is still there, the session hasn't run since, and nothing
+    resumes it but its operator: a send adds `past_reset: true` and its `next_step` says so.
   - It clears on the session's next prompt or tool call (the prompt-submit hook), or on `/hook/turn-ended`,
     which a Stop-started waiter posts: Stop runs only for a turn the API answered.
   - Codex has no `StopFailure`: its sessions are never marked, and behave as before.

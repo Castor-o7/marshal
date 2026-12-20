@@ -495,7 +495,9 @@ record's `resetsAt`, or else the message's "resets …" when it's in the agent's
 takes its hooks from `~/.claude/settings.json` rather than the plugin needs the `StopFailure` entry there
 too (see the plugin's README); `marshal-shim doctor` reports it missing. Until the session runs again (a prompt, a tool call, or a turn that ends with Stop),
 a send to it says `reaches: "limited"` with `limited_until` and a `next_step`, and its waiter holds the mail
-back, unoffered, for the first hook after. Codex has no `StopFailure`, so a Codex session is never marked
+back, unoffered, for the first hook after. Nothing clears the mark at the reset itself: after a limit stop
+Claude Code arms no waiter and doesn't resume by itself, so once `limited_until` has passed a send adds
+`past_reset: true` and says only its operator's prompt will run it. Codex has no `StopFailure`, so a Codex session is never marked
 limited and its sends say what they said before. The daemon logs each `StopFailure` it's told of, error and
 message, so what Claude Code really sends there can be read in its journal.
 

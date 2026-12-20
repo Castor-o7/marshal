@@ -524,10 +524,41 @@ const UNKNOWN_NEXT_STEP: &str = "Nothing has read this recipient's mail in the l
      hooks may not be installed, or it may be stuck). Don't resend: if it matters, tell your \
      operator.";
 
+/// A limited send's fields (MAR-165): `limited_until` when the reset is
+/// known, `past_reset` once it has passed, and the next step.
+fn limited_output(out: &mut Value, until: Option<i64>, now: chrono::DateTime<chrono::Local>) {
+    if let Some(until) = until {
+        out["limited_until"] = json!(until);
+        if until <= now.timestamp_millis() {
+            out["past_reset"] = json!(true);
+        }
+    }
+    out["next_step"] = json!(limited_next_step(until, now));
+}
+
 /// What a sender is told when the recipient is parked on its usage limit
 /// (MAR-165), with the reset time in this machine's clock when it's known.
+/// Once that time has passed and the session is still marked, it hasn't run
+/// since: after a limit stop Claude Code arms no waiter and doesn't resume by
+/// itself (sparkling-pronghorn, 12-18: a wake queued after its reset never
+/// ran), so only its operator's prompt runs it.
 fn limited_next_step(until: Option<i64>, now: chrono::DateTime<chrono::Local>) -> String {
     use chrono::TimeZone;
+    if let Some(at) = until
+        .filter(|ms| *ms <= now.timestamp_millis())
+        .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single())
+    {
+        let when = if at.date_naive() == now.date_naive() {
+            at.format("%H:%M").to_string()
+        } else {
+            at.format("%b %-d %H:%M").to_string()
+        };
+        return format!(
+            "Its last turn ended on its usage limit, which reset at {when}, and it hasn't run \
+             since: nothing runs it now but its operator's prompt. The message waits, unoffered, \
+             for its next prompt or tool call. Don't resend: if it can't wait, tell your operator."
+        );
+    }
     let when = until
         .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single())
         .map(|at| {
@@ -627,15 +658,11 @@ fn send_message_output(result: &SendMessageResult) -> Value {
             }
         }
         "unknown" => out["next_step"] = json!(UNKNOWN_NEXT_STEP),
-        "limited" => {
-            if let Some(until) = result.recipient_usage_limited_until {
-                out["limited_until"] = json!(until);
-            }
-            out["next_step"] = json!(limited_next_step(
-                result.recipient_usage_limited_until,
-                chrono::Local::now()
-            ));
-        }
+        "limited" => limited_output(
+            &mut out,
+            result.recipient_usage_limited_until,
+            chrono::Local::now(),
+        ),
         _ => {}
     }
     out
@@ -1688,6 +1715,42 @@ mod tests {
         assert!(out.get("limited_until").is_none());
         let step = out["next_step"].as_str().unwrap();
         assert!(step.contains("its usage limit: nothing arrives"), "{step}");
+    }
+
+    /// MAR-165: once the reset has passed and the session is still marked,
+    /// it hasn't run since, and only its operator's prompt runs it: the send
+    /// says so, with `past_reset`. A minute before, it's the reset it waits for.
+    #[test]
+    fn a_limit_whose_reset_has_passed_says_only_the_operator_runs_it() {
+        let now = chrono::Local::now();
+        let minute = chrono::Duration::minutes(1);
+        let fields = |until: chrono::DateTime<chrono::Local>| {
+            let mut out = json!({});
+            limited_output(&mut out, Some(until.timestamp_millis()), now);
+            out
+        };
+
+        let before = fields(now + minute);
+        assert!(before.get("past_reset").is_none(), "{before}");
+        let step = before["next_step"].as_str().unwrap();
+        assert!(
+            step.contains("nothing arrives until its usage resets"),
+            "{step}"
+        );
+
+        let after = fields(now - minute);
+        assert_eq!(after["past_reset"], true, "{after}");
+        assert_eq!(after["limited_until"], (now - minute).timestamp_millis());
+        let step = after["next_step"].as_str().unwrap();
+        assert!(step.contains("hasn't run since"), "{step}");
+        assert!(step.contains("but its operator's prompt"), "{step}");
+        assert!(!step.contains("until its usage resets"), "{step}");
+        assert!(step.contains("Don't resend"), "{step}");
+
+        // No reset time: never past it.
+        let mut unknown = json!({});
+        limited_output(&mut unknown, None, now);
+        assert!(unknown.get("past_reset").is_none(), "{unknown}");
     }
 
     /// MAR-149: a send says which path brings the message, never that it was
