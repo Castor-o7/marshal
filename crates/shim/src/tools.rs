@@ -613,6 +613,18 @@ async fn send_keyed(
         host.client
             .send_command::<SendMessage, SendMessageResult>(cmd)
     };
+    // Every status the connection passes through from here on, not a poll: a
+    // reconnect on a near network (MAR-167's watchdog's, say) can go down and
+    // up again in a few milliseconds, between two polls or before the wait.
+    let went_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let went_down_for_sub = Arc::clone(&went_down);
+    let _status_guard = host.client.connection_status().subscribe(move |signal| {
+        if let Signal::Value(status) = signal
+            && !matches!(&**status, ConnectionStatus::Connected(_))
+        {
+            went_down_for_sub.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
     let first_error = match await_command(send(), wait.reply).await {
         Ok(result) => return Ok((result, None)),
         Err(e) if reply_lost(&e) => e,
@@ -624,7 +636,8 @@ async fn send_keyed(
             ConnectionStatus::Connected(_)
         )
     };
-    let conn = wait_for_next_connection(connected, wait.connection, wait.poll).await;
+    let went_down = || went_down.load(std::sync::atomic::Ordering::SeqCst);
+    let conn = wait_for_next_connection(connected, went_down, wait.connection, wait.poll).await;
     if !conn.connected {
         return Err(ToolError::invalid_params(result_unknown(
             &first_error,
@@ -702,12 +715,14 @@ struct ConnectionWait {
     connected: bool,
 }
 
-/// Wait up to `limit` for a new connection: one that comes up after the shim
-/// saw it down. A connection that stays up all the while may be a live one
+/// Wait up to `limit` for a new connection: one that is up after the shim
+/// saw it down, by a poll here or by `went_down` (every status since the send
+/// began). A connection that stays up all the while may be a live one
 /// with a slow daemon, or a dead one not yet noticed; the resend goes on it
 /// anyway at the limit, since a keyed resend can't duplicate.
 async fn wait_for_next_connection(
     connected: impl Fn() -> bool,
+    went_down: impl Fn() -> bool,
     limit: Duration,
     poll: Duration,
 ) -> ConnectionWait {
@@ -716,7 +731,7 @@ async fn wait_for_next_connection(
     loop {
         let up = connected();
         let waited = start.elapsed();
-        if up && saw_down {
+        if up && (saw_down || went_down()) {
             return ConnectionWait {
                 waited,
                 limit,
@@ -1775,6 +1790,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let wait = wait_for_next_connection(
             || !matches!(calls.fetch_add(1, Ordering::SeqCst), 1..=3),
+            || false,
             limit,
             poll,
         )
@@ -1783,14 +1799,20 @@ mod tests {
         assert!(wait.waited < limit, "{wait:?}");
 
         // Up throughout: resent on it at the limit.
-        let wait = wait_for_next_connection(|| true, limit, poll).await;
+        let wait = wait_for_next_connection(|| true, || false, limit, poll).await;
         assert!(!wait.new_connection && wait.connected, "{wait:?}");
         assert!(wait.waited >= limit, "{wait:?}");
 
         // Down throughout: not resent.
-        let wait = wait_for_next_connection(|| false, limit, poll).await;
+        let wait = wait_for_next_connection(|| false, || false, limit, poll).await;
         assert!(!wait.new_connection && !wait.connected, "{wait:?}");
         assert_eq!(wait.limit, limit);
+
+        // MAR-167: down and up again before the wait, or between two polls:
+        // a new connection at once.
+        let wait = wait_for_next_connection(|| true, || true, limit, poll).await;
+        assert!(wait.new_connection && wait.connected, "{wait:?}");
+        assert!(wait.waited < poll, "{wait:?}");
     }
 
     #[test]

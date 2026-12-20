@@ -117,65 +117,88 @@ fn spawn_server() -> (ServerHandle, SocketAddr) {
     panic!("no free port held for the myko server: {lost:?}");
 }
 
-/// A TCP proxy to the server. While `swallow` is set it drops everything the
-/// server sends, as a connection whose far end is asleep does; `cut` closes
-/// every connection it holds, as the kernel does in the end.
+/// A TCP proxy to the server. `swallow_current` makes the connections open
+/// now drop everything the server sends, as a connection whose far end is
+/// asleep does; connections made after stay live. `cut` closes every
+/// connection it holds, as the kernel does in the end. With a `delay`, what
+/// the server sends arrives that much later, as from a loaded daemon.
 struct Proxy {
     addr: SocketAddr,
-    swallow: Arc<AtomicBool>,
-    live: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    live: Live,
 }
+
+type Live = Arc<Mutex<Vec<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>>>;
 
 impl Proxy {
     async fn start(upstream: SocketAddr) -> Self {
+        Self::start_delayed(upstream, Duration::ZERO).await
+    }
+
+    async fn start_delayed(upstream: SocketAddr, delay: Duration) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind proxy");
         let addr = listener.local_addr().expect("proxy addr");
-        let swallow = Arc::new(AtomicBool::new(false));
-        let live: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
-        let (swallow_for_accept, live_for_accept) = (Arc::clone(&swallow), Arc::clone(&live));
+        let live: Live = Arc::default();
+        let live_for_accept = Arc::clone(&live);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
                 let Ok(outbound) = tokio::net::TcpStream::connect(upstream).await else {
                     continue;
                 };
-                let swallow = Arc::clone(&swallow_for_accept);
+                let swallow = Arc::new(AtomicBool::new(false));
+                let swallow_for_task = Arc::clone(&swallow);
                 let task = tokio::spawn(async move {
                     let (mut in_read, mut in_write) = inbound.into_split();
                     let (mut out_read, mut out_write) = outbound.into_split();
                     let up = tokio::io::copy(&mut in_read, &mut out_write);
-                    let down = async {
+                    // A delay line: each chunk is written `delay` after it came.
+                    let (tx, mut rx) =
+                        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                    let read = async {
                         let mut buf = vec![0_u8; 16 * 1024];
                         loop {
                             let n = match out_read.read(&mut buf).await {
                                 Ok(0) | Err(_) => return,
                                 Ok(n) => n,
                             };
-                            if !swallow.load(Ordering::SeqCst)
-                                && in_write.write_all(&buf[..n]).await.is_err()
-                            {
+                            if !swallow_for_task.load(Ordering::SeqCst) {
+                                let due = tokio::time::Instant::now() + delay;
+                                if tx.send((due, buf[..n].to_vec())).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    };
+                    let write = async {
+                        while let Some((due, bytes)) = rx.recv().await {
+                            tokio::time::sleep_until(due).await;
+                            if in_write.write_all(&bytes).await.is_err() {
                                 return;
                             }
                         }
                     };
                     tokio::select! {
                         _ = up => {}
-                        () = down => {}
+                        () = read => {}
+                        () = write => {}
                     }
                 });
-                live_for_accept.lock().unwrap().push(task);
+                live_for_accept.lock().unwrap().push((task, swallow));
             }
         });
-        Self {
-            addr,
-            swallow,
-            live,
+        Self { addr, live }
+    }
+
+    /// The connections open now go deaf; later ones don't.
+    fn swallow_current(&self) {
+        for (_, swallow) in self.live.lock().unwrap().iter() {
+            swallow.store(true, Ordering::SeqCst);
         }
     }
 
     fn cut(&self) {
-        for task in self.live.lock().unwrap().drain(..) {
+        for (task, _) in self.live.lock().unwrap().drain(..) {
             task.abort();
         }
     }
@@ -286,7 +309,7 @@ async fn a_reply_lost_with_its_connection_is_one_message_and_a_real_result() {
         poll: Duration::from_millis(25),
     };
     let cmd = send_to_bravo("hello from a sleeping Mac", "key-asleep");
-    proxy.swallow.store(true, Ordering::SeqCst);
+    proxy.swallow_current();
     let started = Instant::now();
     let ctx = server.ctx.clone();
     let cutter = async {
@@ -297,7 +320,6 @@ async fn a_reply_lost_with_its_connection_is_one_message_and_a_real_result() {
         // The shim gives up on the reply first; then the connection dies.
         let past_reply = wait.reply + Duration::from_millis(200);
         tokio::time::sleep(past_reply.saturating_sub(started.elapsed())).await;
-        proxy.swallow.store(false, Ordering::SeqCst);
         proxy.cut();
     };
     let (sent, ()) = tokio::join!(send_keyed(&host, &cmd, "key-asleep", wait), cutter);
@@ -352,6 +374,121 @@ async fn with_the_daemon_gone_the_result_is_unknown_and_names_the_key() {
     assert!(!text.contains("unresponsive"), "{text}");
 }
 
+// MAR-167: the watchdog.
+
+/// The shim's watchdog on `host`'s client, reconnecting to `addr`.
+fn start_watchdog(host: &ToolHost, addr: SocketAddr) -> Arc<std::sync::atomic::AtomicU64> {
+    let client = Arc::clone(&host.client);
+    crate::watchdog::spawn(
+        Arc::clone(&host.client),
+        move || {
+            client.set_address(None);
+            client.set_address(Some(format!("ws://{addr}")));
+        },
+        crate::watchdog::Config::DEFAULT,
+    )
+}
+
+/// The 12-20 case without the kernel's help: the connection goes deaf and is
+/// never cut. The watchdog hears nothing for 5 s and reconnects, so the send's
+/// one resend reaches the daemon: one message, a real result, one reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deaf_connection_is_reconnected_and_the_send_recovers() {
+    let (server, server_addr) = spawn_server();
+    let proxy = Proxy::start(server_addr).await;
+    let (host, _bravo) = connect(proxy.addr, server_addr, "alpha-wd").await;
+    let reconnects = start_watchdog(&host, proxy.addr);
+    // Past the connection's grace, with pongs arriving.
+    tokio::time::sleep(crate::watchdog::Config::DEFAULT.grace + Duration::from_secs(1)).await;
+    assert_eq!(reconnects.load(Ordering::SeqCst), 0, "a live connection");
+
+    proxy.swallow_current();
+    let wait = ReplyWait {
+        reply: Duration::from_secs(2),
+        connection: Duration::from_secs(6),
+        poll: Duration::from_millis(25),
+    };
+    let cmd = send_to_bravo("hello down a deaf connection", "key-deaf");
+    let (result, resent) = send_keyed(&host, &cmd, "key-deaf", wait)
+        .await
+        .expect("a real result after the watchdog's reconnect");
+    let resent = resent.expect("it was resent");
+    assert!(resent.wait.new_connection, "{resent:?}");
+    assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+    let stored = messages(&server.ctx);
+    assert_eq!(stored.len(), 1, "one message in the store: {stored:?}");
+    assert_eq!(result.message_id, stored[0].id);
+    server.shutdown();
+}
+
+/// The same deaf connection with no watchdog: the resend goes down it too, and
+/// the caller is told the result is unknown. The limit MAR-167 closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_the_watchdog_a_deaf_connection_leaves_the_result_unknown() {
+    let (server, server_addr) = spawn_server();
+    let proxy = Proxy::start(server_addr).await;
+    let (host, _bravo) = connect(proxy.addr, server_addr, "alpha-nowd").await;
+    proxy.swallow_current();
+    let wait = ReplyWait {
+        reply: Duration::from_secs(2),
+        connection: Duration::from_secs(6),
+        poll: Duration::from_millis(25),
+    };
+    let cmd = send_to_bravo("hello down a deaf connection", "key-nowd");
+    let error = send_keyed(&host, &cmd, "key-nowd", wait)
+        .await
+        .expect_err("no reply to either try");
+    assert!(
+        error.message.starts_with("result unknown"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("nor to one resend"),
+        "{}",
+        error.message
+    );
+    assert_eq!(messages(&server.ctx).len(), 1, "stored once all the same");
+    server.shutdown();
+}
+
+/// A loaded daemon answering 3 s late, and a quiet connection answering at
+/// once: each second's pong still arrives, so the watchdog never reconnects,
+/// and a send on the late one gets its reply first time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_or_quiet_live_connection_is_never_reconnected() {
+    let (server, server_addr) = spawn_server();
+    let late = Proxy::start_delayed(server_addr, Duration::from_secs(3)).await;
+    let quiet = Proxy::start(server_addr).await;
+    let (late_host, _bravo) = connect(late.addr, server_addr, "alpha-late").await;
+    let (quiet_host, _bravo2) = connect(quiet.addr, server_addr, "alpha-quiet").await;
+    let late_reconnects = start_watchdog(&late_host, late.addr);
+    let quiet_reconnects = start_watchdog(&quiet_host, quiet.addr);
+
+    let started = Instant::now();
+    let cmd = send_to_bravo("hello from under load", "key-late");
+    let (_, resent) = send_keyed(&late_host, &cmd, "key-late", ReplyWait::DEFAULT)
+        .await
+        .expect("a late reply is a reply");
+    assert!(resent.is_none(), "answered first time: {resent:?}");
+    tokio::time::sleep(Duration::from_secs(15).saturating_sub(started.elapsed())).await;
+
+    for (what, host, n) in [
+        ("late", &late_host, &late_reconnects),
+        ("quiet", &quiet_host, &quiet_reconnects),
+    ] {
+        assert_eq!(n.load(Ordering::SeqCst), 0, "{what}: no reconnect");
+        assert!(
+            matches!(
+                host.client.connection_status_sync(),
+                ConnectionStatus::Connected(_)
+            ),
+            "{what}: still connected"
+        );
+    }
+    server.shutdown();
+}
+
 /// Under Codex the shim owns no session: the caller is named by `asSession`,
 /// and the shim's own row is a placeholder. A resend goes straight on the new
 /// connection, without waiting on the placeholder's registration or sending
@@ -393,7 +530,7 @@ async fn under_codex_the_resend_names_its_session_and_registers_no_placeholder()
     };
     let mut cmd = send_to_bravo("hello from codex", "key-codex");
     cmd.as_session = Some(SessionId(Arc::from("codex-real")));
-    proxy.swallow.store(true, Ordering::SeqCst);
+    proxy.swallow_current();
     let started = Instant::now();
     let ctx = server.ctx.clone();
     let cutter = async {
@@ -403,7 +540,6 @@ async fn under_codex_the_resend_names_its_session_and_registers_no_placeholder()
         .await;
         let past_reply = wait.reply + Duration::from_millis(200);
         tokio::time::sleep(past_reply.saturating_sub(started.elapsed())).await;
-        proxy.swallow.store(false, Ordering::SeqCst);
         proxy.cut();
     };
     let (sent, ()) = tokio::join!(send_keyed(&host, &cmd, "key-codex", wait), cutter);

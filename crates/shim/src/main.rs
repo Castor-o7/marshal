@@ -40,6 +40,7 @@ mod terminal_send;
 mod tls_link;
 mod tools;
 mod transcript;
+mod watchdog;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -606,7 +607,20 @@ async fn serve() -> Result<()> {
 
     // All queries / handlers / connection subscribers are registered.
     // Now it's safe to start the WS handshake.
-    tls_link::connect(&client, daemon_address);
+    tls_link::connect(&client, daemon_address.clone());
+
+    // MAR-167: a connection that looks up but on which nothing, not even a
+    // pong, has arrived for a few seconds is dropped and made again, so a
+    // send's one resend (MAR-166) reaches a live daemon.
+    let client_for_watchdog = Arc::clone(&client);
+    let watchdog_reconnects = watchdog::spawn(
+        Arc::clone(&client),
+        move || {
+            client_for_watchdog.set_address(None);
+            tls_link::connect(&client_for_watchdog, daemon_address.clone());
+        },
+        watchdog::Config::DEFAULT,
+    );
 
     // Parent-death watchdog — defense in depth beside the exit-on-EOF path.
     // Stdin EOF is the primary death signal, but it never arrives when a
@@ -806,6 +820,7 @@ async fn serve() -> Result<()> {
     // clobbering them with stale defaults.
     let activity_for_publish = Arc::clone(&activity);
     let client_for_publish = Arc::clone(&client);
+    let watchdog_for_publish = Arc::clone(&watchdog_reconnects);
     let session_for_publish = Arc::clone(&session);
     // The live roster we already subscribe to — ground truth for whether our own
     // registration actually landed (see the self-check in the publisher loop).
@@ -968,6 +983,7 @@ async fn serve() -> Result<()> {
                             "unregistered"
                         },
                         linked,
+                        watchdog_for_publish.load(std::sync::atomic::Ordering::Relaxed),
                     ),
                 );
                 // Live-channel state for the statusline's `no live channel` warning —
@@ -1595,9 +1611,14 @@ fn health_file_name(session_id: &str) -> String {
 /// mtime means the shim (and thus this session's MCP tools) died or hung. Best-effort.
 /// The heartbeat's text: the status word, then `link=up` or `link=down` for this
 /// shim's connection to the daemon (MAR-130). A statusline that finds no
-/// `link=` token (a shim from before MAR-130) probes the daemon itself.
-pub(crate) fn health_line(status: &str, linked: bool) -> String {
-    format!("{status} link={}", if linked { "up" } else { "down" })
+/// `link=` token (a shim from before MAR-130) probes the daemon itself. Then
+/// `watchdog=N`: how many times this shim has reconnected a connection it
+/// heard nothing on since it started (MAR-167), which `doctor` reports.
+pub(crate) fn health_line(status: &str, linked: bool, watchdog_reconnects: u64) -> String {
+    format!(
+        "{status} link={} watchdog={watchdog_reconnects}",
+        if linked { "up" } else { "down" }
+    )
 }
 
 pub(crate) fn write_health(session_id: &str, status: &str) {
