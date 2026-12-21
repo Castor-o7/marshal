@@ -232,9 +232,10 @@ Honest, and each with where it closes.
   counting those left out (MAR-155). Both kinds also reach the roster (MAR-160): a daemon-owned
   `Refusal` row per principal and kind, with this hour's count and fixed advice, which
   `marshal-shim roster` lists as `refused_last_hour` and the TUI notes in its header, so an old
-  client that doesn't appear says why where its operator looks. A row names the principal only as
-  the daemon does (a pairing name, `this host`, or `unpaired` for a caller with none), never by
-  anything the caller sent, and carries no session id. At most 1024 rows, each gone an hour after its
+  client that doesn't appear says why where its operator looks. An empty list means none, or a
+  daemon too old to say: a daemon from before MAR-160 answers the query empty (MAR-163). A row
+  names the principal only as the daemon does (a pairing name, `this host`, or `unpaired` for a
+  caller with none), never by anything the caller sent, and carries no session id. At most 1024 rows, each gone an hour after its
   last refusal; a restart may forget them. Plain mode refuses nothing, so it has none.
 - **Run, and not yet run, outside loopback tests.** Run on scratch (12-18): pairing, hooks through
   the front, wakes, a daemon restart and a revoke between two network namespaces joined by a veth
