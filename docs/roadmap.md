@@ -1030,6 +1030,31 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   test under auth of `DeleteSession` and `DeleteSessions` (it failed at the timeout before the fix) and a unit
   test of the window and its edges. myko dropping a command silently when its second check refuses is myko's,
   noted rather than changed (no new upstream PRs).
+- [x] **MAR-165: A session parked on its usage limit says so, and isn't woken into a queue it won't drain.**
+  From jade-blenny's findings after the 12-18 weekly limit (`0xF-findings/wake-none-after-limit.md` in Rally):
+  three of six sessions showed wake `none` and could only be woken by hand. A turn that ends on an API error
+  runs Claude Code's `StopFailure` hook, not Stop, so no waiter was armed; where an older waiter was still
+  running, it delivered once into a session parked on the limit, which queued the wake and never ran it, and
+  the mail stayed offered and unread.
+  - The plugin's hooks gain `StopFailure` (matcher `rate_limit`): `marshal-shim claude-hook stop-failure`
+    posts `/hook/stop-failure`, with the reset time read from "resets Dec 20, 8am (America/New_York)" when the
+    zone is the agent's own. The daemon sets `Session.usage_limited_at` and `usage_limited_until` under the
+    Session write lock, and logs the hook's fields.
+  - While it's set: the roster's `wake` is `limited` and `usage_limited` is `{since, until}`; a send says
+    `reaches: "limited"`, `limited_until`, and a `next_step`; the waiter holds the session's mail, unoffered.
+  - Once `limited_until` has passed and the mark is still there, the session hasn't run since, and nothing
+    resumes it but its operator: a send adds `past_reset: true` and its `next_step` says so.
+  - It clears on the session's next prompt or tool call (the prompt-submit hook), or on `/hook/turn-ended`,
+    which a Stop-started waiter posts: Stop runs only for a turn the API answered.
+  - Codex has no `StopFailure`: its sessions are never marked, and behave as before.
+
+  Tested by `usage_limited` (the daemon, through its hook listener): a rate-limit `StopFailure` marks the
+  session and a send says so, a held wait ends without offering the mail, `turn-ended` clears it and the
+  waiter then delivers, a prompt clears it and surfaces the mail, and another API error marks nothing. Without
+  the waiter's check, the waiter delivers into the limited session. The shim's tests read the transcripts'
+  reset lines in New York's December offset, refuse another zone, and build the hook's body from an input
+  shaped like the docs' with the transcripts' message.
+
 - [x] **MAR-164: A registration never takes a session's place backwards.** From rugged-gull's mixed-version run
   (12-20): a new MCP shim under a running agent (Claude Code restarts it on a crash or `/mcp` reconnect) starts
   in the agent's launch directory and registered that, so the session showed its launch cwd, project and room

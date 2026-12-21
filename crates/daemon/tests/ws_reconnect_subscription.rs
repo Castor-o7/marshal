@@ -173,6 +173,8 @@ fn session_set_event(id: &str) -> MEvent {
         last_heard_at: None,
         harness: None,
         identity: None,
+        usage_limited_at: None,
+        usage_limited_until: None,
     };
     MEvent::from_item(&session, MEventType::SET, &uuid::Uuid::new_v4().to_string())
 }

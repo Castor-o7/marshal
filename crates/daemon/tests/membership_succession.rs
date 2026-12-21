@@ -73,6 +73,8 @@ fn session(cwd: &str, identity: Option<&str>, client: &str) -> Session {
         last_heard_at: None,
         harness: Some("claude".into()),
         identity: identity.map(str::to_string),
+        usage_limited_at: None,
+        usage_limited_until: None,
     }
 }
 

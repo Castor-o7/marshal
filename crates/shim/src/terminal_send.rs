@@ -194,6 +194,8 @@ pub async fn run(target: Target, body: String) -> Result<()> {
         agent_id: None,
         harness: None,
         identity: None,
+        usage_limited_at: None,
+        usage_limited_until: None,
     };
     // The shim's registration keeps the session it last set, to skip stale retries.
     let current = Arc::new(std::sync::Mutex::new(session.clone()));
@@ -301,6 +303,8 @@ mod tests {
             agent_id: None,
             harness: None,
             identity: None,
+            usage_limited_at: None,
+            usage_limited_until: None,
         })
     }
 
@@ -424,6 +428,8 @@ mod tests {
             wake,
             delivered_live: false,
             recipient_heard_at: None,
+            recipient_usage_limited_at: None,
+            recipient_usage_limited_until: None,
         })
     }
 

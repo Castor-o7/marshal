@@ -72,6 +72,12 @@ const CLAUDE_HOOKS: &[(&str, &str, bool)] = &[
     ),
     ("SessionStart", "marshal-shim claude-hook wait", true),
     ("Stop", "marshal-shim claude-hook wait", true),
+    // MAR-165: a turn that ends on the usage limit runs this instead of Stop.
+    (
+        "StopFailure",
+        "marshal-shim claude-hook stop-failure",
+        false,
+    ),
     (
         "UserPromptSubmit",
         "marshal-shim claude-hook prompt-submit",

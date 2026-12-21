@@ -86,6 +86,8 @@ mod tests {
             last_heard_at: None,
             harness: None,
             identity: None,
+            usage_limited_at: None,
+            usage_limited_until: None,
         };
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["activityAt"], 1_794_186_070_745_i64);
@@ -133,6 +135,8 @@ mod tests {
             last_heard_at: None,
             harness: None,
             identity: None,
+            usage_limited_at: None,
+            usage_limited_until: None,
         };
         let json = serde_json::to_value(&s).unwrap();
         // camelCase on the wire (matches the rest of the codebase).
@@ -179,6 +183,8 @@ mod tests {
             last_heard_at: None,
             harness: None,
             identity: None,
+            usage_limited_at: None,
+            usage_limited_until: None,
         };
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["operator"], "trevor");
@@ -431,6 +437,23 @@ pub struct Session {
     ///   holder is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+
+    /// When this session's last turn ended on its usage limit (MAR-165):
+    /// Claude Code's `StopFailure` hook with `error: "rate_limit"`, which
+    /// runs instead of Stop, so no waiter is armed, and a wake that does
+    /// arrive is queued in a session that won't run it. While it's set, the
+    /// waiter holds the session's mail back (it stays unoffered) and a send
+    /// says `reaches: "limited"`. The next prompt, tool call or ended turn
+    /// clears it. Never set for a harness without `StopFailure` (Codex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limited_at: Option<i64>,
+
+    /// When that limit resets, if the hook's message named a time the shim
+    /// could read (MAR-165): "resets Dec 20, 8am (America/New_York)" in the
+    /// agent's own time zone. Passing it doesn't clear the limit: only the
+    /// session running again does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limited_until: Option<i64>,
 }
 
 /// Resolve the session a write command is acting *as*.
@@ -738,8 +761,20 @@ impl myko::command::CommandHandler for RegisterSession {
         update_registered_session(&ctx, &id, |prior| {
             let mut session = self.session;
             keep_hooks_place(&mut session, prior);
+            keep_usage_limit(&mut session, prior);
             session
         })
+    }
+}
+
+/// The usage limit is the daemon's to set and clear (MAR-165), from the
+/// session's hooks. A shim registers its whole row again on every new
+/// connection (a daemon restart, a wake from sleep, a reconnect) and carries
+/// none, so a registration keeps the prior row's.
+pub fn keep_usage_limit(session: &mut Session, prior: Option<&Session>) {
+    if let Some(prior) = prior {
+        session.usage_limited_at = prior.usage_limited_at;
+        session.usage_limited_until = prior.usage_limited_until;
     }
 }
 
@@ -835,6 +870,8 @@ mod status_age_tests {
             last_heard_at: None,
             harness: None,
             identity: None,
+            usage_limited_at: None,
+            usage_limited_until: None,
         }
     }
 

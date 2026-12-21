@@ -52,6 +52,8 @@ fn sender() -> Session {
         last_heard_at: None,
         harness: None,
         identity: None,
+        usage_limited_at: None,
+        usage_limited_until: None,
     }
 }
 

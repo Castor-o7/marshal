@@ -75,6 +75,12 @@ fn view(
                     "current_task_age_s": marshal_entities::status_age_s(s, now_ms),
                     "waiting": waiting_until.is_some(),
                     "waiting_until": waiting_until,
+                    // MAR-165: its last turn ended on its usage limit and it
+                    // hasn't run since; `until` is the reset, when known.
+                    "usage_limited": s.usage_limited_at.map(|since| serde_json::json!({
+                        "since": since,
+                        "until": s.usage_limited_until,
+                    })),
                 },
                 "declared": {
                     "machine": s.host.as_ref().map(|h| h.name.as_str()),
@@ -218,6 +224,8 @@ mod tests {
             agent_id: None,
             harness: None,
             identity: None,
+            usage_limited_at: None,
+            usage_limited_until: None,
         })
     }
 

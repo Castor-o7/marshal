@@ -1158,6 +1158,8 @@ mod tests {
                 kind: None,
                 harness: None,
                 identity: None,
+                usage_limited_at: None,
+                usage_limited_until: None,
             }));
             for room in ["everyone".to_string(), format!("room{i}")] {
                 snap.members.push(Arc::new(RoomMember {

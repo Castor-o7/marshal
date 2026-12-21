@@ -108,6 +108,13 @@ pub struct SendMessageResult {
     /// a daemon before MAR-149, or for a recipient no hook has read for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_heard_at: Option<i64>,
+    /// The recipient's `usage_limited_at` (MAR-165): its last turn ended on
+    /// its usage limit, so nothing reaches it until it runs again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_usage_limited_at: Option<i64>,
+    /// The recipient's `usage_limited_until`, when known (MAR-165).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_usage_limited_until: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +249,13 @@ impl CommandHandler for SendMessage {
                     }
                     // Already stored, and delivered or waiting in the inbox. What
                     // happened to its live push wasn't recorded, so don't claim any.
+                    // Whether its recipient is parked on its usage limit is current
+                    // state, so say it as the first try did (MAR-165): a resend after
+                    // a lost reply (MAR-166) answers here.
+                    let limited = first
+                        .to_session_id
+                        .as_ref()
+                        .and_then(|to| sessions.iter().find(|s| &s.id == to));
                     return Ok(SendMessageResult {
                         message_id: first.id.clone(),
                         to_session_id: first
@@ -253,6 +267,8 @@ impl CommandHandler for SendMessage {
                         wake: WakeStatus::Unobserved,
                         delivered_live: false,
                         recipient_heard_at: None,
+                        recipient_usage_limited_at: limited.and_then(|s| s.usage_limited_at),
+                        recipient_usage_limited_until: limited.and_then(|s| s.usage_limited_until),
                     });
                 }
                 Some(guard)
@@ -404,6 +420,8 @@ impl CommandHandler for SendMessage {
             wake,
             delivered_live,
             recipient_heard_at: recipient.last_heard_at,
+            recipient_usage_limited_at: recipient.usage_limited_at,
+            recipient_usage_limited_until: recipient.usage_limited_until,
         })
     }
 }

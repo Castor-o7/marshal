@@ -155,6 +155,8 @@ fn main() -> Result<()> {
             let base = argv.next();
             if ep == "wait" {
                 codex_hook::wait_hook(base.as_deref());
+            } else if ep == "stop-failure" {
+                codex_hook::stop_failure_hook(base.as_deref());
             } else {
                 codex_hook::run_for(codex_hook::Harness::Claude, &ep, base.as_deref());
             }
@@ -506,6 +508,8 @@ async fn serve() -> Result<()> {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
+        usage_limited_at: None,
+        usage_limited_until: None,
     };
     let session = Arc::new(Mutex::new(session));
 
@@ -2333,6 +2337,8 @@ mod tests {
                 last_heard_at: None,
                 harness: None,
                 identity: None,
+                usage_limited_at: None,
+                usage_limited_until: None,
             })
         };
         assert!(registered_on_roster(&[row("me", Some("c"))], &[], &me));
