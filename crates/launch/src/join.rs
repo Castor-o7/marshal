@@ -56,13 +56,27 @@ fn same_dir(a: &str, b: &str) -> bool {
 
 /// Find the launched agent's row: `agent_id`, plus `host.name` and `cwd` from the adapter's report.
 pub fn find<'a>(sessions: &'a [Arc<Session>], agent_id: &str, launched: &Launched) -> Join<'a> {
+    find_on(sessions, agent_id, launched, None)
+}
+
+/// [`find`], also taking `also_host` for the launched host. Under pairing the
+/// daemon names a paired machine's rows by its pairing name (MAR-85), which
+/// needn't be its hostname, so a launch on this machine passes that name.
+pub fn find_on<'a>(
+    sessions: &'a [Arc<Session>],
+    agent_id: &str,
+    launched: &Launched,
+    also_host: Option<&str>,
+) -> Join<'a> {
     let mut refused = Vec::new();
     for s in sessions.iter().map(|s| s.as_ref()) {
         if s.agent_id.as_deref() != Some(agent_id) {
             continue;
         }
         let host = s.host.as_ref().map(|h| h.name.as_str());
-        if !host.is_some_and(|h| same_host(h, &launched.host)) {
+        if !host.is_some_and(|h| {
+            same_host(h, &launched.host) || also_host.is_some_and(|a| same_host(h, a))
+        }) {
             refused.push(format!(
                 "session {} carries this launch's id but runs on {}, not {}",
                 s.id.0,
@@ -92,12 +106,44 @@ pub fn nickname_of(nicknames: &[Arc<SessionNickname>], s: &Session) -> String {
         .unwrap_or_else(|| marshal_entities::nickname(&s.id.0))
 }
 
+/// What to add to "couldn't reach the daemon" for a `wss://` address: the
+/// pin or the bearer it went without, either of which a `--tls` daemon needs.
+fn tls_hint(
+    address: &str,
+    no_pin: bool,
+    has_bearer: bool,
+    sources: &marshal_tls::Sources<'_>,
+) -> String {
+    if !address.starts_with("wss://") {
+        return String::new();
+    }
+    let mut hint = Vec::new();
+    if no_pin {
+        hint.push(marshal_tls::no_pin_message(address, sources));
+    }
+    if !has_bearer {
+        hint.push(format!(
+            "no bearer token for {address}: pair this machine (`marshal-shim pair <code>`), \
+             or set {}",
+            marshal_tls::TOKEN_ENV
+        ));
+    }
+    if hint.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", hint.join("; "))
+    }
+}
+
 /// The launcher's view of the roster.
 pub struct Roster {
     client: MykoClient,
     address: String,
     sessions: hyphae::Cell<Vec<Arc<Session>>, hyphae::CellImmutable>,
     nicknames: hyphae::Cell<Vec<Arc<SessionNickname>>, hyphae::CellImmutable>,
+    /// This machine's pairing name, if it's paired: the host the daemon
+    /// gives the rows of an agent launched here.
+    paired_as: Option<String>,
 }
 
 /// A launched agent that joined.
@@ -109,12 +155,42 @@ pub struct Joined {
 
 impl Roster {
     /// Connect to the daemon at `address`, or say it couldn't, before anything starts.
+    ///
+    /// A `wss://` address to a `--tls` daemon goes through `marshal-tls`'s
+    /// pinned tunnel with this machine's bearer, found as the shim finds them
+    /// (MAR-158): the pin in `MARSHAL_TLS_PIN`, `tls-pin` or the pairing, the
+    /// bearer in `MARSHAL_TOKEN`, the pairing or `local-token`.
     pub async fn connect(address: &str) -> Result<Self> {
         marshal_entities::link();
+        // myko enables aws-lc-rs and marshal-tls ring, and rustls's
+        // `builder()` panics with two providers unless one is installed.
+        marshal_tls::install_provider();
+        let sources = marshal_tls::Sources::system();
+        let dial = match marshal_tls::dial(address, &sources) {
+            Ok(dial) => dial,
+            Err(e) => bail!("{e}, so nothing was started"),
+        };
+        // With no pin, a TLS proxy the system trusts still works; a `--tls`
+        // daemon's self-signed certificate won't, and the timeout says why.
+        let no_pin = matches!(dial, marshal_tls::Dial::NoPin(_));
+        // The bearer only where it stays off the wire: over TLS or to this
+        // host, as the shim decides (a plain daemon elsewhere checks none).
+        let paired_as = marshal_tls::pairing(&sources)
+            .map(|p| p.name)
+            .filter(|n| !n.trim().is_empty());
+        let bearer = dial
+            .carries_bearer()
+            .then(|| marshal_tls::bearer(&sources))
+            .flatten();
+        let dial = dial.address().to_string();
         let client = MykoClient::new();
         let sessions = client.watch_query::<GetAllSessions>(GetAllSessions {});
         let nicknames = client.watch_query::<GetAllSessionNicknames>(GetAllSessionNicknames {});
-        client.set_address(Some(address.to_string()));
+        client.set_address(Some(dial));
+        let has_bearer = match bearer {
+            Some(token) => client.set_bearer_token(token).is_ok(),
+            None => false,
+        };
         let started = Instant::now();
         while !matches!(
             client.connection_status_sync(),
@@ -122,8 +198,9 @@ impl Roster {
         ) {
             if started.elapsed() > CONNECT_TIMEOUT {
                 bail!(
-                    "couldn't reach the Marshal daemon at {address} within {}s, so nothing was started",
-                    CONNECT_TIMEOUT.as_secs()
+                    "couldn't reach the Marshal daemon at {address} within {}s, so nothing was started{}",
+                    CONNECT_TIMEOUT.as_secs(),
+                    tls_hint(address, no_pin, has_bearer, &sources)
                 );
             }
             tokio::time::sleep(POLL).await;
@@ -133,6 +210,7 @@ impl Roster {
             address: address.to_string(),
             sessions,
             nicknames,
+            paired_as,
         })
     }
 
@@ -158,7 +236,12 @@ impl Roster {
         let mut last_status = Instant::now();
         loop {
             let sessions = self.sessions.get();
-            let refused = match find(&sessions, agent_id, launched) {
+            // A paired machine's own agent may carry its pairing name.
+            let also = self
+                .paired_as
+                .as_deref()
+                .filter(|_| same_host(&launched.host, &crate::tmux::this_host()));
+            let refused = match find_on(&sessions, agent_id, launched, also) {
                 Join::Joined(s) => {
                     return Ok(Joined {
                         session_id: s.id.0.to_string(),
@@ -210,6 +293,25 @@ impl Roster {
 mod tests {
     use super::*;
     use marshal_entities::{HostInfo, SessionId};
+
+    #[test]
+    fn an_unreachable_tls_daemon_says_what_was_missing() {
+        let dir = std::path::PathBuf::from("/nonexistent/config");
+        let none = |_: &str| None;
+        let files = |name: &str| vec![dir.join("marshal").join(name)];
+        let sources = marshal_tls::Sources {
+            env: &none,
+            files: &files,
+        };
+        assert_eq!(tls_hint("ws://h:6155", true, false, &sources), "");
+        assert_eq!(tls_hint("wss://h:6155", false, true, &sources), "");
+        assert_eq!(
+            tls_hint("wss://h:6155", true, false, &sources),
+            " (no TLS pin for wss://h:6155: set MARSHAL_TLS_PIN, or put the daemon's fingerprint \
+             in /nonexistent/config/marshal/tls-pin; no bearer token for wss://h:6155: pair this \
+             machine (`marshal-shim pair <code>`), or set MARSHAL_TOKEN)"
+        );
+    }
 
     fn row(id: &str, host: Option<&str>, cwd: &str, agent_id: Option<&str>) -> Arc<Session> {
         let mut v = serde_json::json!({
@@ -283,5 +385,24 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(find(&[], "launch-1", &launched()), Join::Waiting(vec![]));
+    }
+
+    #[test]
+    fn a_paired_machines_agent_under_its_pairing_name_has_joined() {
+        // Under pairing the daemon names the row by the pairing (MAR-85).
+        let rows = [row("mine", Some("a1"), "/w/app", Some("launch-1"))];
+        assert!(matches!(
+            find(&rows, "launch-1", &launched()),
+            Join::Waiting(_)
+        ));
+        match find_on(&rows, "launch-1", &launched(), Some("a1")) {
+            Join::Joined(s) => assert_eq!(s.id.0.as_ref(), "mine"),
+            other => panic!("{other:?}"),
+        }
+        let elsewhere = [row("theirs", Some("laptop"), "/w/app", Some("launch-1"))];
+        assert!(matches!(
+            find_on(&elsewhere, "launch-1", &launched(), Some("a1")),
+            Join::Waiting(_)
+        ));
     }
 }
