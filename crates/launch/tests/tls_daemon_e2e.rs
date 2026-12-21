@@ -7,6 +7,8 @@
 //! bearer in `local-token`, as the shim does, through `marshal-tls`:
 //! - the launch connects and the agent joins: a stand-in harness making
 //!   Claude's hook calls through a real `marshal-shim`, over `https://`;
+//! - with no `MARSHAL_BASE_URL`: the launcher's probe and the shim both find
+//!   the hooks on the daemon's own port (MAR-161), not on 6156;
 //! - the first task is sent, and the agent reads it through its hooks;
 //! - the launcher's DeleteSession of its own row answers `deleted: true`
 //!   (MAR-152 made it answer under auth; before, it went unanswered);
@@ -108,8 +110,11 @@ fn a_launch_to_a_tls_daemon_joins_sends_its_first_task_and_returns() {
     // starts any thread of its own; the tmux server and agent inherit them.
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", &config);
-        std::env::set_var("MARSHAL_BASE_URL", &daemon.hook_url);
+        // No MARSHAL_BASE_URL: the launcher's probe and the agent's shim find
+        // the hooks themselves, on the daemon's own port through its front
+        // (MAR-161). Setting it here once hid that the probe went to 6156.
         for k in [
+            "MARSHAL_BASE_URL",
             "MARSHAL_HOST",
             "MARSHAL_TLS_PIN",
             "MARSHAL_TOKEN",
