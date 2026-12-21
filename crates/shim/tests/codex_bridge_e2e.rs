@@ -620,6 +620,7 @@ fn emit_message(ctx: &Arc<MykoServerContext>, id: &str, recipient: &str) {
             sent_at: 2,
             from_kind: None,
             from_machine: None,
+            seq: None,
         })
         .expect("emit direct message");
 }

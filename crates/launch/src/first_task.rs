@@ -94,15 +94,25 @@ where
     }
 }
 
+/// What [`send`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    /// The task's message id.
+    pub message_id: String,
+    /// Whether the daemon answered the launcher's DeleteSession of its own
+    /// row with `deleted: true`. A refused or unanswered delete is said on
+    /// stderr; the daemon reaps the row once the connection closes anyway.
+    pub launcher_row_deleted: bool,
+}
+
 /// Send `body` to `to` under a fresh `launcher` row, and remove the row after.
-/// Returns the message id.
 pub async fn send(
     roster: &Roster,
     to: &str,
     body: String,
     host: &str,
     operator: Option<&str>,
-) -> Result<String> {
+) -> Result<Sent> {
     let client = roster.client();
     let id = uuid::Uuid::new_v4().to_string();
     let cwd = std::env::current_dir()
@@ -141,8 +151,23 @@ pub async fn send(
     let deleted = client.send_command::<DeleteSession, DeleteSessionResult>(&DeleteSession {
         id: session.id.clone(),
     });
-    let _ = await_command(deleted, REGISTER_TIMEOUT).await;
-    result
+    let launcher_row_deleted = match await_command(deleted, REGISTER_TIMEOUT).await {
+        Ok(DeleteSessionResult { deleted: true, .. }) => true,
+        Ok(_) => {
+            eprintln!(
+                "warning: the daemon says the launcher's own row {id} wasn't there to delete"
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!("warning: the launcher's own row {id} wasn't deleted: {e}");
+            false
+        }
+    };
+    result.map(|message_id| Sent {
+        message_id,
+        launcher_row_deleted,
+    })
 }
 
 #[cfg(test)]

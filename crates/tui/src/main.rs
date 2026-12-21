@@ -1394,6 +1394,7 @@ mod tests {
                 sent_at: 0,
                 from_kind: None,
                 from_machine: None,
+                seq: None,
             }));
         }
         for (pane, first_label, last_label) in [

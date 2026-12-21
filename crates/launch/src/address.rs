@@ -4,8 +4,8 @@
 //! which is wrong anywhere else. So the launcher passes a separate launch
 //! address, and refuses a loopback one for any adapter but `tmux`, which runs
 //! on this machine. The address must reach both of the daemon's listeners:
-//! the Myko port it names, and the hook port (6156) on the same host, which
-//! the agent's hooks use to register its row.
+//! the Myko port it names, and the hook listener the agent's hooks will use to
+//! register its row, found as the shim finds it ([`hook_target`], MAR-161).
 
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -15,8 +15,10 @@ use anyhow::{Result, bail};
 
 /// The daemon address when nothing else names one.
 pub const DEFAULT_DAEMON_ADDRESS: &str = "ws://localhost:6155";
-/// The hook listener's port (`MARSHAL_HOOK_BIND`); the shim derives it from the
-/// daemon address's host.
+/// The hook listener's own port (`MARSHAL_HOOK_BIND`). The shim uses it only
+/// behind a TLS proxy (a `wss://` address with no pin) or for an address with
+/// no port; otherwise its hooks go to the daemon's port, where the daemon's
+/// front serves them too (MAR-122).
 pub const HOOK_PORT: u16 = 6156;
 /// The only adapter allowed a loopback launch address.
 pub const LOCAL_ADAPTER: &str = "tmux";
@@ -199,22 +201,72 @@ pub fn check_hook_base_for_adapter(adapter: &str, hook_base: Option<&str>) -> Re
     Ok(())
 }
 
+/// Where the agent's hooks will go for daemon `address`, as the shim derives
+/// it (`codex_hook::resolve_base`, MAR-161): `hook_base` (the agent's
+/// `MARSHAL_BASE_URL`) if set; else this machine's pairing's `hooks`
+/// (`paired_hooks`, `host:port`); else the daemon's own port on its host,
+/// which the daemon's front serves hooks on (MAR-122); else 6156, for a TLS
+/// proxy (`wss://` with no pin, `pinned` false) or an address with no port.
+pub fn hook_target(
+    address: &str,
+    hook_base: Option<&str>,
+    paired_hooks: Option<&str>,
+    pinned: bool,
+) -> Result<(String, u16)> {
+    if let Some(base) = hook_base.map(str::trim).filter(|b| !b.is_empty()) {
+        return http_host_port(base);
+    }
+    if let Some(hooks) = paired_hooks.map(str::trim).filter(|h| !h.is_empty()) {
+        return host_port(&format!("ws://{hooks}"));
+    }
+    let (host, port) = host_port(address)?;
+    let proxied = address.starts_with("wss://") && !pinned;
+    let authority = address
+        .split_once("://")
+        .map_or(address, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let has_port = match authority.strip_prefix('[') {
+        Some(v6) => v6
+            .split_once(']')
+            .is_some_and(|(_, after)| after.starts_with(':')),
+        None => authority.contains(':'),
+    };
+    Ok(if proxied || !has_port {
+        (host, HOOK_PORT)
+    } else {
+        (host, port)
+    })
+}
+
 /// Connect to both of the daemon's listeners at `address`, from here, and say
-/// which one can't be reached. An agent whose hooks can't reach the hook port
-/// never appears on the roster, and that would otherwise show only as a timeout.
+/// which one can't be reached. An agent whose hooks can't reach the hook
+/// listener never appears on the roster, and that would otherwise show only as
+/// a timeout.
 ///
-/// The hook listener is the one the agent's shim will use: `hook_base` (the
-/// `MARSHAL_BASE_URL` the agent is given) if set, else port 6156 on the launch
-/// address's host, as the shim derives it.
+/// The hook listener is the one the agent's shim will use, found by
+/// [`hook_target`] from `hook_base` and this machine's pin and pairing.
 pub fn probe(address: &str, hook_base: Option<&str>, timeout: Duration) -> Result<()> {
+    let sources = marshal_tls::Sources::system();
+    let pairing = marshal_tls::pairing(&sources);
+    let pinned = matches!(marshal_tls::pin(&sources), Ok(Some(_)));
     let daemon = host_port(address)?;
-    let hook = match hook_base.map(str::trim).filter(|b| !b.is_empty()) {
-        Some(base) => http_host_port(base)?,
-        None => (daemon.0.clone(), HOOK_PORT),
+    let hook = hook_target(
+        address,
+        hook_base,
+        pairing.as_ref().map(|p| p.hooks.as_str()),
+        pinned,
+    )?;
+    // Through the daemon's front the hooks share its port and its bind.
+    let hook_bind = if hook == daemon {
+        "MARSHAL_BIND"
+    } else {
+        "MARSHAL_HOOK_BIND"
     };
     for (what, (host, port), bind) in [
         ("daemon", daemon, "MARSHAL_BIND"),
-        ("hook", hook, "MARSHAL_HOOK_BIND"),
+        ("hook", hook, hook_bind),
     ] {
         if !reachable(&host, port, timeout) {
             bail!(
@@ -407,6 +459,49 @@ mod tests {
         assert!(
             err.contains("daemon listener") && err.contains("MARSHAL_BIND"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn the_hook_target_is_where_the_shim_sends_its_hooks() {
+        let t = |a: &str, base: Option<&str>, paired: Option<&str>, pinned: bool| {
+            hook_target(a, base, paired, pinned).unwrap()
+        };
+        let at = |h: &str, p: u16| (h.to_string(), p);
+        // A --tls daemon (pinned): its front, on its own port. Before MAR-161
+        // this was 6156, loopback-only under --tls, so a paired launch failed.
+        assert_eq!(t("wss://murph:6155", None, None, true), at("murph", 6155));
+        assert_eq!(
+            t("wss://[fd77::1]:6155", None, None, true),
+            at("fd77::1", 6155)
+        );
+        // A plain daemon's front serves hooks on its port too (MAR-122).
+        assert_eq!(t("ws://murph:6155", None, None, false), at("murph", 6155));
+        assert_eq!(
+            t("ws://murph:7000/myko", None, None, false),
+            at("murph", 7000)
+        );
+        // A TLS proxy (no pin), or no port: the hook listener's own port.
+        assert_eq!(
+            t("wss://proxy.example:443", None, None, false),
+            at("proxy.example", 6156)
+        );
+        assert_eq!(t("ws://murph", None, None, false), at("murph", 6156));
+        assert_eq!(t("wss://[fd77::1]", None, None, true), at("fd77::1", 6156));
+        // This machine's pairing names the hooks, ahead of the address.
+        assert_eq!(
+            t("wss://murph:6155", None, Some("[fd77::1]:6157"), true),
+            at("fd77::1", 6157)
+        );
+        // MARSHAL_BASE_URL ahead of everything.
+        assert_eq!(
+            t(
+                "wss://murph:6155",
+                Some("https://hooks.example:9000/"),
+                Some("x:1"),
+                true
+            ),
+            at("hooks.example", 9000)
         );
     }
 }
