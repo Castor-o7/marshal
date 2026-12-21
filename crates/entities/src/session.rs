@@ -735,8 +735,41 @@ impl myko::command::CommandHandler for RegisterSession {
         self.session.host =
             attested_host(self.session.host.take(), paired_machine(&ctx).as_deref());
         let id = self.session.id.clone();
-        update_registered_session(&ctx, &id, |_| self.session)
+        update_registered_session(&ctx, &id, |prior| {
+            let mut session = self.session;
+            keep_hooks_place(&mut session, prior);
+            session
+        })
     }
+}
+
+/// A registration never takes a session's place backwards (MAR-164). The
+/// agent's hooks write `cwd` as it moves; the shim follows on its next tick
+/// (MAR-153), so its copy can be behind the row:
+/// - a re-send between a hook's move and that tick (a reconnect, a daemon
+///   restart, an id drift);
+/// - a new shim process under the same agent (Claude Code restarting its MCP
+///   server: a crash, `/mcp` reconnect), which starts in the agent's launch
+///   directory and has followed nothing.
+///
+/// Either put the old place back, and then the row's `cwd` matched what the
+/// shim followed, so it stayed wrong until the next hook (rugged-gull: "the
+/// next hook plus a tick"). So when the registration comes from the same
+/// agent process as the prior row (`agent_pid`, MAR-150) and the prior row is
+/// somewhere else, its `cwd`, `project` and `git_branch` stand, as one place,
+/// and the shim's next tick follows that `cwd`. A new agent process (a session
+/// resumed in another directory) brings its own place, as does a shim that
+/// declares no agent pid; and where the cwds agree, the registration's project
+/// and branch are kept, since the shim resolves those.
+pub fn keep_hooks_place(session: &mut Session, prior: Option<&Session>) {
+    let Some(prior) = prior else { return };
+    let same_agent = session.agent_pid.is_some() && session.agent_pid == prior.agent_pid;
+    if !same_agent || prior.cwd.is_empty() || prior.cwd == session.cwd {
+        return;
+    }
+    session.cwd.clone_from(&prior.cwd);
+    session.project.clone_from(&prior.project);
+    session.git_branch.clone_from(&prior.git_branch);
 }
 
 /// The paired machine behind a request, from the identity myko#129's provider

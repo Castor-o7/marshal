@@ -1024,6 +1024,20 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   test under auth of `DeleteSession` and `DeleteSessions` (it failed at the timeout before the fix) and a unit
   test of the window and its edges. myko dropping a command silently when its second check refuses is myko's,
   noted rather than changed (no new upstream PRs).
+- [x] **MAR-164: A registration never takes a session's place backwards.** From rugged-gull's mixed-version run
+  (12-20): a new MCP shim under a running agent (Claude Code restarts it on a crash or `/mcp` reconnect) starts
+  in the agent's launch directory and registered that, so the session showed its launch cwd, project and room
+  until the next hook plus a tick. With MAR-153 that's a flap out of the project room and back. A re-send
+  between a hook's move and the shim's tick did the same.
+  - `RegisterSession` keeps the prior row's `cwd`, `project` and `git_branch`, as one place, when the
+    registration comes from the same agent process (`agent_pid`, MAR-150) and the row is somewhere else. The
+    hooks are the `cwd`'s authority; the shim's next tick follows it.
+  - A new agent process (a session resumed in another directory) and a shim declaring no agent pid bring their
+    own place; where shim and row agree, the shim's project and branch win.
+
+  Tested by `reregister_place`: launch in alpha, a hook to beta/sub, then a new shim in alpha keeps beta; a
+  re-send in the window keeps the hook's cwd; a new agent pid and a pid-less shim bring their own. Without the
+  fix the new shim brings alpha back.
 - [x] **MAR-162: Send order is total within a millisecond.** From rugged-gull's mixed-version run (12-20): on
   main/main a burst once read 3, 5, 4, 6. MAR-148's `(sent_at, id)` tie-break orders same-millisecond sends by id,
   but every send through the shim carries an idempotency key, and a keyed send's id is derived from it (UUIDv5),
