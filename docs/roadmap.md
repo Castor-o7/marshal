@@ -935,6 +935,23 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
 - [ ] **Keep accepting the shim's `DeleteSession` until v0.60.2 is gone.** It sends one on exit and on
   id drift; refusing it would leave its row (or an old-id ghost) until the grace. A shim from MAR-143
   on leaves through `LeaveSession` and sends `DeleteSession` only to an older daemon.
+- [x] **MAR-161: marshal-launch probes the hook address the shim will use, not port 6156.** The TLS
+  rehearsal's part 6 found every launch from a paired machine refused before it started ("the hook
+  listener at <daemon>:6156 can't be reached"): under `--tls` that port is loopback-only, while the
+  shim sends hooks to `MARSHAL_BASE_URL`, else the pairing's `hooks`, else the daemon's own port
+  through its front (MAR-122), and 6156 only behind a no-pin TLS proxy or for an address with no
+  port. `address::hook_target` derives it the same way. `tests/tls_daemon_e2e.rs` no longer sets
+  `MARSHAL_BASE_URL`, which had hidden this; with the old probe it fails with the rehearsal's error.
+- [x] **MAR-158: marshal-launch speaks TLS: the pin and a bearer, as the shim does.** The TLS
+  rehearsal's part 5 found every launch to a `--tls` daemon ending at "couldn't reach the Marshal
+  daemon": its client had no pin and no bearer. The shim's pin, bearer and pinned loopback tunnel
+  moved into a crate of their own, `marshal-tls` (crates/tls-client), with no myko or
+  marshal-entities in it, so Rally's Marshal client (on crates.io's myko) can take it too (RAL-252).
+  The shim calls it with its own config rules, unchanged; the launcher reads the pin from
+  `MARSHAL_TLS_PIN`, `tls-pin` or the pairing and the bearer from `MARSHAL_TOKEN`, the pairing or
+  `local-token`. `tests/tls_daemon_e2e.rs` launches against a real `--tls` daemon: the agent joins
+  over https hooks, reads its first task, the launcher's row goes (MAR-152's DeleteSession), and
+  stop clears the agent's row. On main's launcher it fails with the rehearsal's error.
 - [x] **MAR-155: Under pairing, a refused write to a session the principal doesn't hold is logged.**
   `SessionBinding` sees the principal on every write, so each refusal of a session the caller doesn't
   hold (a setter, `LeaveSession`, `DeleteSession(s)`, `asSession`, `RegisterSession` of another's id,

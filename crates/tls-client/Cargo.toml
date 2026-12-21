@@ -1,0 +1,31 @@
+[package]
+name = "marshal-tls"
+version = "0.61.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "A client's side of a marshal-daemon --tls: the pin, the bearer, and a pinned loopback tunnel for myko's client."
+repository = "https://github.com/ignition-is-go/marshal"
+keywords = ["marshal", "tls", "pinning", "myko"]
+categories = ["network-programming"]
+
+[package.metadata.flux]
+# Published as a dep of marshal-shim and marshal-launch, which cargo requires
+# (with a matching version), as for marshal-entities.
+tasks = ["check", "build", "test", "lint", "publish"]
+
+# Deliberately free of myko and marshal-entities, so a client on another myko
+# (Rally, on crates.io's) can take it as a git dependency without a second one.
+# It hands back the address to dial and the bearer; the caller sets them.
+[dependencies]
+base64 = "0.22"
+log = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+
+[dev-dependencies]
+tempfile = "3"
