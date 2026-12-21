@@ -942,6 +942,13 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   through its front (MAR-122), and 6156 only behind a no-pin TLS proxy or for an address with no
   port. `address::hook_target` derives it the same way. `tests/tls_daemon_e2e.rs` no longer sets
   `MARSHAL_BASE_URL`, which had hidden this; with the old probe it fails with the rehearsal's error.
+- [x] **MAR-168: spawn_e2e's window test leaves nothing running.** Its fake terminal kept script's
+  stdin open with `sleep 300 |`, which nothing ever ended: once the window closed, the `sleep` and
+  the shell waiting on it held what the test run gave them, ci-local's target-directory lock among
+  them, for five minutes after the tests passed (seen by the lamplighter: passed 10:44:01, lock
+  held to 10:47:29). The terminal now ends the `sleep` when script exits and writes the pids of
+  what it runs; the test asserts all of them are gone once the window closes, and `Rig`'s drop ends
+  any left on another way out. Without the reap the test fails naming the `sleep`.
 - [x] **MAR-158: marshal-launch speaks TLS: the pin and a bearer, as the shim does.** The TLS
   rehearsal's part 5 found every launch to a `--tls` daemon ending at "couldn't reach the Marshal
   daemon": its client had no pin and no bearer. The shim's pin, bearer and pinned loopback tunnel
