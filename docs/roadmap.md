@@ -935,6 +935,30 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
 - [ ] **Keep accepting the shim's `DeleteSession` until v0.60.2 is gone.** It sends one on exit and on
   id drift; refusing it would leave its row (or an old-id ghost) until the grace. A shim from MAR-143
   on leaves through `LeaveSession` and sends `DeleteSession` only to an older daemon.
+- [x] **MAR-161: marshal-launch probes the hook address the shim will use, not port 6156.** The TLS
+  rehearsal's part 6 found every launch from a paired machine refused before it started ("the hook
+  listener at <daemon>:6156 can't be reached"): under `--tls` that port is loopback-only, while the
+  shim sends hooks to `MARSHAL_BASE_URL`, else the pairing's `hooks`, else the daemon's own port
+  through its front (MAR-122), and 6156 only behind a no-pin TLS proxy or for an address with no
+  port. `address::hook_target` derives it the same way. `tests/tls_daemon_e2e.rs` no longer sets
+  `MARSHAL_BASE_URL`, which had hidden this; with the old probe it fails with the rehearsal's error.
+- [x] **MAR-168: spawn_e2e's window test leaves nothing running.** Its fake terminal kept script's
+  stdin open with `sleep 300 |`, which nothing ever ended: once the window closed, the `sleep` and
+  the shell waiting on it held what the test run gave them, ci-local's target-directory lock among
+  them, for five minutes after the tests passed (seen by the lamplighter: passed 10:44:01, lock
+  held to 10:47:29). The terminal now ends the `sleep` when script exits and writes the pids of
+  what it runs; the test asserts all of them are gone once the window closes, and `Rig`'s drop ends
+  any left on another way out. Without the reap the test fails naming the `sleep`.
+- [x] **MAR-158: marshal-launch speaks TLS: the pin and a bearer, as the shim does.** The TLS
+  rehearsal's part 5 found every launch to a `--tls` daemon ending at "couldn't reach the Marshal
+  daemon": its client had no pin and no bearer. The shim's pin, bearer and pinned loopback tunnel
+  moved into a crate of their own, `marshal-tls` (crates/tls-client), with no myko or
+  marshal-entities in it, so Rally's Marshal client (on crates.io's myko) can take it too (RAL-252).
+  The shim calls it with its own config rules, unchanged; the launcher reads the pin from
+  `MARSHAL_TLS_PIN`, `tls-pin` or the pairing and the bearer from `MARSHAL_TOKEN`, the pairing or
+  `local-token`. `tests/tls_daemon_e2e.rs` launches against a real `--tls` daemon: the agent joins
+  over https hooks, reads its first task, the launcher's row goes (MAR-152's DeleteSession), and
+  stop clears the agent's row. On main's launcher it fails with the rehearsal's error.
 - [x] **MAR-155: Under pairing, a refused write to a session the principal doesn't hold is logged.**
   `SessionBinding` sees the principal on every write, so each refusal of a session the caller doesn't
   hold (a setter, `LeaveSession`, `DeleteSession(s)`, `asSession`, `RegisterSession` of another's id,
@@ -1006,6 +1030,32 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   test under auth of `DeleteSession` and `DeleteSessions` (it failed at the timeout before the fix) and a unit
   test of the window and its edges. myko dropping a command silently when its second check refuses is myko's,
   noted rather than changed (no new upstream PRs).
+- [x] **MAR-164: A registration never takes a session's place backwards.** From rugged-gull's mixed-version run
+  (12-20): a new MCP shim under a running agent (Claude Code restarts it on a crash or `/mcp` reconnect) starts
+  in the agent's launch directory and registered that, so the session showed its launch cwd, project and room
+  until the next hook plus a tick. With MAR-153 that's a flap out of the project room and back. A re-send
+  between a hook's move and the shim's tick did the same.
+  - `RegisterSession` keeps the prior row's `cwd`, `project` and `git_branch`, as one place, when the
+    registration comes from the same agent process (`agent_pid`, MAR-150) and the row is somewhere else. The
+    hooks are the `cwd`'s authority; the shim's next tick follows it.
+  - A new agent process (a session resumed in another directory) and a shim declaring no agent pid bring their
+    own place; where shim and row agree, the shim's project and branch win.
+
+  Tested by `reregister_place`: launch in alpha, a hook to beta/sub, then a new shim in alpha keeps beta; a
+  re-send in the window keeps the hook's cwd; a new agent pid and a pid-less shim bring their own. Without the
+  fix the new shim brings alpha back.
+- [x] **MAR-162: Send order is total within a millisecond.** From rugged-gull's mixed-version run (12-20): on
+  main/main a burst once read 3, 5, 4, 6. MAR-148's `(sent_at, id)` tie-break orders same-millisecond sends by id,
+  but every send through the shim carries an idempotency key, and a keyed send's id is derived from it (UUIDv5),
+  so those ties fell in hash order: exactly in a burst, where order matters most.
+  - `Message.seq` is the daemon's send sequence, stamped on every direct, room and @mention message: the larger
+    of the last plus one and the clock in microseconds, so it increases strictly within a daemon and across its
+    restarts unless the clock steps back.
+  - `send_order` and the hook inbox's merge sort by `(sent_at, seq, id)`. A row from an older daemon has no
+    `seq`, still reads, and sorts first within its millisecond.
+
+  Tested by `send_order_same_ms`: 30 keyed sends on a fixed clock, all in one millisecond, read back 1–30 unread,
+  30–1 as history, and 1–20 then 21–30 through the hook inbox. With MAR-148's `(sent_at, id)` order it fails.
 - [ ] **MAR-148: The inbox reads oldest first, in send order.** From rugged-gull's 0xF finding M4: a burst of 25 came
   back newest first and shuffled within a millisecond, the oldest five last. Josh meant "the inbox acted as a queue"
   under Muster. Done when:
@@ -1062,3 +1112,53 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   path part without `.git` is the project; with no such remote the folder's name stays; a fork reads as its own
   repository's name (the upstream's, unless the fork was renamed); tested on a real clone in a team-named folder,
   with an upstream remote, a fork and a renamed fork, and on the URL forms git takes.
+- [ ] **MAR-166: A send whose reply never came is sent once more on the next connection, and is one message.** On 12-20
+  a Mac slept 6 s after one of its agents sent a message. The daemon stored it in 2.5 s, but its reply died with the
+  connection, which the daemon's kernel dropped 16 minutes later. When the Mac woke, the shim's 10 s had run out. The
+  clock wasn't to blame: Rust's `Instant` on macOS stops during sleep, so the 10 s were time awake. The shim said
+  "daemon unresponsive", and the agent resent with new text, making a second copy. Done when: a `send_message` that times
+  out, or whose reply handler is dropped, waits up to 5 s for the shim's next connection. That is one seen to come up
+  after being seen down, or the same one at the limit. It then waits for the session's registration and sends once
+  more with the same idempotency key and body. The daemon answers a keyed send it already stored with that message, so
+  this is one message and a real result either way. The output's `resent` says why, how long it waited, the limit and
+  whether the connection was new. Only if no connection comes back, or the resend also gets no reply or is refused,
+  does it say "result unknown: it may already have been sent", naming the key and that a resend with it can't make a
+  second copy. That text is never an unbound refusal, which would make the write run again under a new key. The
+  timeout no longer says "daemon unresponsive". `broadcast` carries no key, so it isn't resent: a lost reply says the
+  result is unknown, that a resend can duplicate, and to look in `marshal://messages?room=…&sent=true` first.
+  `join_room`, `leave_room` and `ack_messages` set state, so theirs says repeating is safe. `set_status` doesn't wait
+  for a reply. Tested against a real myko server through a proxy that swallows the reply and then cuts the
+  connection: one message in the store, the stored message's result returned. A resend under another key fails that
+  test with two. With the daemon shut down: the "unknown" text with the key. Not done here, upstream's: myko's client
+  pings every second and never checks for a pong, so a dead socket goes unnoticed until the kernel gives up, about
+  16 minutes. The shim could notice sooner on its own. myko sets `last_message` on every frame it receives,
+  pongs included (captured by default), so a watchdog could reconnect (`set_address(None)`, then the address
+  again) once nothing has arrived for a few seconds while pings go out. That's unbuilt and untested. The first
+  thing to check is what such a reconnect does to commands in flight.
+- [ ] **MAR-167: The shim reconnects a connection it has heard nothing on, so a send's one resend reaches a live
+  daemon.** MAR-166's limit, recorded at its verify: a dead connection can still read as connected for the whole 5 s
+  wait (half-open, the shim awake, the kernel not yet given up), so the resend goes down it too and the caller is told
+  "result unknown". myko's client pings every second and never checks for the pong. Done when: the shim watches
+  myko's `last_message`, which every frame received sets, pongs included. When nothing has arrived for 5 s on a
+  connection that looks up, it drops the connection and connects again. It can't storm:
+  - silence counts only while connected, when myko's pings go out;
+  - it counts only after the first 5 s of a connection, and of a wake, which is seen as the wall clock running ahead
+    of the monotonic one;
+  - at most one reconnect is made per 30 s.
+
+  Each reconnect is one log line saying how long it had heard nothing, with its number since start. The health file's
+  `watchdog=N` carries the count, and `marshal-shim doctor` reports it for each running shim. A send's wait for its
+  next connection follows every status from the moment it began, not a poll, so a reconnect quicker than a poll, or
+  made before the timeout, counts as new and the resend goes at once. Tested against a real myko server through a
+  proxy:
+  - a connection that goes deaf and is never cut is reconnected once, with one message stored and a real result;
+  - without the watchdog, the same connection leaves "result unknown";
+  - a daemon answering 3 s late, and a quiet live connection, are never reconnected in 15 s, and the late one's send
+    is answered first time.
+- [x] **Considered and declined (lucid-stag, 12-20): marking an operator's other sessions usage-limited when one is.**
+  From rugged-gull's second read of MAR-165: the limit is the account's, but it's marked per session, so another
+  idle session of the same operator is woken once into the limit before its own `StopFailure` marks it. Declined:
+  Marshal knows an operator and a host, not an account, and holding mail for a session that isn't actually limited
+  is worse than one wasted wake. A sibling woken into the limit marks itself, and MAR-82 re-offers the mail it
+  didn't confirm. The cheaper thing that would help, not yet built: when one of an operator's sessions is marked,
+  the roster and Rally may say "others of this operator are probably limited too", without changing delivery.

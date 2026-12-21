@@ -17,7 +17,6 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use myko::prelude::{EventPublishing as _, RequestScoped as _};
 use myko::{
     command::{CommandContext, CommandError, CommandHandler},
@@ -151,7 +150,7 @@ impl CommandHandler for BroadcastMessage {
         // Persist the single Message row up-front so per-recipient
         // failures still leave durable history that the broadcast was
         // attempted.
-        let now = Utc::now().timestamp_millis();
+        let now = crate::message_now_ms();
         let msg = Message {
             response_required: self.response_required,
             id: MessageId(Arc::from(Uuid::now_v7().to_string())),
@@ -163,6 +162,7 @@ impl CommandHandler for BroadcastMessage {
             sent_at: now,
             from_kind: sender.kind.clone(),
             from_machine: sender.host.as_ref().map(|h| h.name.clone()),
+            seq: Some(crate::next_send_seq()),
         };
         ctx.emit_set(&msg)?;
 
@@ -240,6 +240,7 @@ impl CommandHandler for BroadcastMessage {
                 sent_at: now,
                 from_kind: sender.kind.clone(),
                 from_machine: sender.host.as_ref().map(|h| h.name.clone()),
+                seq: Some(crate::next_send_seq()),
             };
             ctx.emit_set(&ping)?;
             let (context_body, body_truncated) =

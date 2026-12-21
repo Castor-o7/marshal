@@ -367,10 +367,10 @@ mod tests {
 
     #[test]
     fn the_heartbeat_line_round_trips() {
-        let line = crate::health_line("unregistered", false);
+        let line = crate::health_line("unregistered", false, 0);
         assert_eq!(status_word(&line), "unregistered");
         assert_eq!(link_state(&line), Some(false));
-        assert_eq!(link_state(&crate::health_line("ok", true)), Some(true));
+        assert_eq!(link_state(&crate::health_line("ok", true, 2)), Some(true));
         assert_eq!(status_word("ok"), "ok");
         assert_eq!(link_state("ok"), None);
     }
