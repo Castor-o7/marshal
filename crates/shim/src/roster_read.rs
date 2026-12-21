@@ -17,8 +17,10 @@
 //! Beside the sessions, `refused_last_hour` lists what the daemon refused under
 //! auth in the last hour, per principal and kind (MAR-160): an old client
 //! that writes its row raw doesn't appear on the roster, and this says why.
-//! Every field is the daemon's own. It's empty in plain mode, and `null` from
-//! a daemon too old to keep it.
+//! Every field is the daemon's own. An empty list means none, or a daemon too
+//! old to say: a daemon from before MAR-160 answers the query empty (MAR-163),
+//! so `[]` doesn't prove nothing was refused. `null` means the daemon gave no
+//! answer within `REFUSALS_GRACE`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,8 +37,8 @@ use serde_json::{Value, json};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
-/// How long, once the roster has come, to wait for the refusals: a daemon
-/// from before MAR-160 never answers that query.
+/// How long, once the roster has come, to wait for the refusals. A daemon from
+/// before MAR-160 does answer, empty (MAR-163); this bounds one that doesn't.
 const REFUSALS_GRACE: Duration = Duration::from_secs(1);
 
 fn view(
@@ -255,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn refusals_are_listed_newest_first_and_null_from_an_older_daemon() {
+    fn refusals_are_listed_newest_first_and_null_without_an_answer() {
         // MAR-160: the daemon's own fields only, newest first.
         let refusal = |principal: &str, kind: &str, last_at: i64| {
             Arc::new(Refusal {
@@ -286,11 +288,15 @@ mod tests {
         );
         assert_eq!(listed[1]["principal"], "laptop");
         let none = view(&[session()], &[], &[], Some(&[]), 100);
-        assert_eq!(none["refused_last_hour"], json!([]), "plain mode: nothing");
+        assert_eq!(
+            none["refused_last_hour"],
+            json!([]),
+            "plain mode, or a daemon too old to say"
+        );
         let old = view(&[session()], &[], &[], None, 100);
         assert!(
             old["refused_last_hour"].is_null(),
-            "a daemon that doesn't keep them"
+            "no answer within the grace"
         );
     }
 
