@@ -372,7 +372,11 @@ fn linux_start_ticks(stat: &str) -> Option<u64> {
 pub(crate) struct ManifestFields {
     /// `name` — the operator's `/rename` value, or Claude's auto-title.
     pub name: Option<String>,
-    /// `status` — live turn-state: `busy` / `idle` / `shell`.
+    /// `status` — live turn-state: `busy` / `idle` / `shell`, or `waiting`.
+    /// A `waiting` manifest that says what for (`waitingFor`, such as "input
+    /// needed": a prompt only the operator can answer) reads as
+    /// `waiting: <what for>` (MAR-169), so the roster tells a session blocked
+    /// on its operator from one nothing can wake.
     pub activity: Option<String>,
     /// `kind` — `interactive` / `bg`. Static over a session's life.
     pub kind: Option<String>,
@@ -450,7 +454,10 @@ fn parse_manifest_fields(content: &str) -> Option<ManifestFields> {
     };
     Some(ManifestFields {
         name: str_field("name"),
-        activity: str_field("status"),
+        activity: match (str_field("status"), str_field("waitingFor")) {
+            (Some(status), Some(what)) if status == "waiting" => Some(format!("waiting: {what}")),
+            (status, _) => status,
+        },
         kind: str_field("kind"),
         status_updated_at: m
             .get("statusUpdatedAt")
@@ -1059,6 +1066,29 @@ mod tests {
         .unwrap();
         assert_eq!(m.activity.as_deref(), Some("idle"));
         assert_eq!(m.status_updated_at, Some(1_794_186_070_745));
+    }
+
+    #[test]
+    fn a_waiting_manifest_says_what_for() {
+        // Claude Code's manifest while a prompt waits on the operator (MAR-169).
+        let m = parse_manifest_fields(
+            r#"{"pid":1,"status":"waiting","waitingFor":"input needed","statusUpdatedAt":1797880346990}"#,
+        )
+        .unwrap();
+        assert_eq!(m.activity.as_deref(), Some("waiting: input needed"));
+        assert_eq!(m.status_updated_at, Some(1_797_880_346_990));
+        // Without the field, or with an empty one, it reads as before.
+        for json in [
+            r#"{"status":"waiting"}"#,
+            r#"{"status":"waiting","waitingFor":""}"#,
+            r#"{"status":"waiting","waitingFor":null}"#,
+        ] {
+            let m = parse_manifest_fields(json).unwrap();
+            assert_eq!(m.activity.as_deref(), Some("waiting"), "{json}");
+        }
+        // waitingFor only qualifies a wait: any other status is left as it is.
+        let m = parse_manifest_fields(r#"{"status":"busy","waitingFor":"input needed"}"#).unwrap();
+        assert_eq!(m.activity.as_deref(), Some("busy"));
     }
 
     #[test]

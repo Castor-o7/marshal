@@ -267,7 +267,9 @@ pub struct Session {
     pub session_name: Option<String>,
 
     /// Live activity / turn-state, from Claude's per-PID manifest `status`:
-    /// `"busy"` (processing a turn), `"idle"` (awaiting input), or `"shell"`
+    /// `"busy"` (processing a turn), `"idle"` (awaiting input), `"waiting"` or
+    /// `"waiting: <what for>"` (blocked, as on a prompt for the operator:
+    /// `"waiting: input needed"`, MAR-169), or `"shell"`
     /// (in a shell command). A truer "is this agent working right now" signal
     /// than `last_activity_at`, which only moves on MCP tool calls — an agent
     /// can be `busy` for minutes without touching marshal. The shim pushes it

@@ -942,6 +942,15 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   through its front (MAR-122), and 6156 only behind a no-pin TLS proxy or for an address with no
   port. `address::hook_target` derives it the same way. `tests/tls_daemon_e2e.rs` no longer sets
   `MARSHAL_BASE_URL`, which had hidden this; with the old probe it fails with the rehearsal's error.
+- [x] **MAR-169: The roster says what a waiting session waits for.** From the 12-21 14:19 roll:
+  glacial-serval read as unwakeable (wake none, activity "waiting"), which was taken for a restart
+  stranding an old shim. Its Claude manifest said `"status":"waiting","waitingFor":"input needed"`
+  from 14:12: a prompt only the operator could answer. Its wait hook had delivered mail at 14:14 and
+  exited, as it should, and Claude Code holds that rewake until the blocked turn ends. The shim now
+  reports such a manifest's activity as `waiting: <waitingFor>` (`waiting: input needed`), so the
+  roster tells "blocked on its operator" from "nothing can wake it". A manifest without the field reads
+  as before. A `held` wake state (offered, rewake pending) was weighed and left: the wake state is
+  worked out from the session and its waiters alone, and it would need each session's unacked offers too.
 - [x] **MAR-168: spawn_e2e's window test leaves nothing running.** Its fake terminal kept script's
   stdin open with `sleep 300 |`, which nothing ever ended: once the window closed, the `sleep` and
   the shell waiting on it held what the test run gave them, ci-local's target-directory lock among
