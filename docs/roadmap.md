@@ -935,6 +935,30 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
 - [ ] **Keep accepting the shim's `DeleteSession` until v0.60.2 is gone.** It sends one on exit and on
   id drift; refusing it would leave its row (or an old-id ghost) until the grace. A shim from MAR-143
   on leaves through `LeaveSession` and sends `DeleteSession` only to an older daemon.
+- [x] **MAR-161: marshal-launch probes the hook address the shim will use, not port 6156.** The TLS
+  rehearsal's part 6 found every launch from a paired machine refused before it started ("the hook
+  listener at <daemon>:6156 can't be reached"): under `--tls` that port is loopback-only, while the
+  shim sends hooks to `MARSHAL_BASE_URL`, else the pairing's `hooks`, else the daemon's own port
+  through its front (MAR-122), and 6156 only behind a no-pin TLS proxy or for an address with no
+  port. `address::hook_target` derives it the same way. `tests/tls_daemon_e2e.rs` no longer sets
+  `MARSHAL_BASE_URL`, which had hidden this; with the old probe it fails with the rehearsal's error.
+- [x] **MAR-168: spawn_e2e's window test leaves nothing running.** Its fake terminal kept script's
+  stdin open with `sleep 300 |`, which nothing ever ended: once the window closed, the `sleep` and
+  the shell waiting on it held what the test run gave them, ci-local's target-directory lock among
+  them, for five minutes after the tests passed (seen by the lamplighter: passed 10:44:01, lock
+  held to 10:47:29). The terminal now ends the `sleep` when script exits and writes the pids of
+  what it runs; the test asserts all of them are gone once the window closes, and `Rig`'s drop ends
+  any left on another way out. Without the reap the test fails naming the `sleep`.
+- [x] **MAR-158: marshal-launch speaks TLS: the pin and a bearer, as the shim does.** The TLS
+  rehearsal's part 5 found every launch to a `--tls` daemon ending at "couldn't reach the Marshal
+  daemon": its client had no pin and no bearer. The shim's pin, bearer and pinned loopback tunnel
+  moved into a crate of their own, `marshal-tls` (crates/tls-client), with no myko or
+  marshal-entities in it, so Rally's Marshal client (on crates.io's myko) can take it too (RAL-252).
+  The shim calls it with its own config rules, unchanged; the launcher reads the pin from
+  `MARSHAL_TLS_PIN`, `tls-pin` or the pairing and the bearer from `MARSHAL_TOKEN`, the pairing or
+  `local-token`. `tests/tls_daemon_e2e.rs` launches against a real `--tls` daemon: the agent joins
+  over https hooks, reads its first task, the launcher's row goes (MAR-152's DeleteSession), and
+  stop clears the agent's row. On main's launcher it fails with the rehearsal's error.
 - [x] **MAR-155: Under pairing, a refused write to a session the principal doesn't hold is logged.**
   `SessionBinding` sees the principal on every write, so each refusal of a session the caller doesn't
   hold (a setter, `LeaveSession`, `DeleteSession(s)`, `asSession`, `RegisterSession` of another's id,
@@ -1000,6 +1024,32 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   test under auth of `DeleteSession` and `DeleteSessions` (it failed at the timeout before the fix) and a unit
   test of the window and its edges. myko dropping a command silently when its second check refuses is myko's,
   noted rather than changed (no new upstream PRs).
+- [x] **MAR-164: A registration never takes a session's place backwards.** From rugged-gull's mixed-version run
+  (12-20): a new MCP shim under a running agent (Claude Code restarts it on a crash or `/mcp` reconnect) starts
+  in the agent's launch directory and registered that, so the session showed its launch cwd, project and room
+  until the next hook plus a tick. With MAR-153 that's a flap out of the project room and back. A re-send
+  between a hook's move and the shim's tick did the same.
+  - `RegisterSession` keeps the prior row's `cwd`, `project` and `git_branch`, as one place, when the
+    registration comes from the same agent process (`agent_pid`, MAR-150) and the row is somewhere else. The
+    hooks are the `cwd`'s authority; the shim's next tick follows it.
+  - A new agent process (a session resumed in another directory) and a shim declaring no agent pid bring their
+    own place; where shim and row agree, the shim's project and branch win.
+
+  Tested by `reregister_place`: launch in alpha, a hook to beta/sub, then a new shim in alpha keeps beta; a
+  re-send in the window keeps the hook's cwd; a new agent pid and a pid-less shim bring their own. Without the
+  fix the new shim brings alpha back.
+- [x] **MAR-162: Send order is total within a millisecond.** From rugged-gull's mixed-version run (12-20): on
+  main/main a burst once read 3, 5, 4, 6. MAR-148's `(sent_at, id)` tie-break orders same-millisecond sends by id,
+  but every send through the shim carries an idempotency key, and a keyed send's id is derived from it (UUIDv5),
+  so those ties fell in hash order: exactly in a burst, where order matters most.
+  - `Message.seq` is the daemon's send sequence, stamped on every direct, room and @mention message: the larger
+    of the last plus one and the clock in microseconds, so it increases strictly within a daemon and across its
+    restarts unless the clock steps back.
+  - `send_order` and the hook inbox's merge sort by `(sent_at, seq, id)`. A row from an older daemon has no
+    `seq`, still reads, and sorts first within its millisecond.
+
+  Tested by `send_order_same_ms`: 30 keyed sends on a fixed clock, all in one millisecond, read back 1–30 unread,
+  30–1 as history, and 1–20 then 21–30 through the hook inbox. With MAR-148's `(sent_at, id)` order it fails.
 - [ ] **MAR-148: The inbox reads oldest first, in send order.** From rugged-gull's 0xF finding M4: a burst of 25 came
   back newest first and shuffled within a millisecond, the oldest five last. Josh meant "the inbox acted as a queue"
   under Muster. Done when:

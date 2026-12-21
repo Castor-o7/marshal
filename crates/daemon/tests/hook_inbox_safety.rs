@@ -249,6 +249,7 @@ fn a_stored_message_id_cannot_close_the_inbox_from_the_truncation_notice() {
         sent_at: chrono::Utc::now().timestamp_millis(),
         from_kind: None,
         from_machine: None,
+        seq: None,
     });
 
     let inbox = daemon.prompt_submit("victim");

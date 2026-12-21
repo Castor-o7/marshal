@@ -117,6 +117,16 @@ pub struct MessageView {
     pub from_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_machine: Option<String>,
+    /// The daemon's send sequence (`Message::seq`, MAR-162), for ordering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+/// [`send_order`] for message views: the hook inbox merges direct and room
+/// mail as views and orders them with this.
+#[must_use]
+pub fn view_send_order(a: &MessageView, b: &MessageView) -> std::cmp::Ordering {
+    (a.sent_at, a.seq, a.message_id.0.as_ref()).cmp(&(b.sent_at, b.seq, b.message_id.0.as_ref()))
 }
 
 impl MessageView {
@@ -153,13 +163,15 @@ pub struct RecipientStatus {
 
 const DEFAULT_LIMIT: u32 = 50;
 
-/// The order messages were sent in: by `sent_at`, then by id. A message id is
-/// a UUIDv7, ordered by creation within the daemon, except a keyed send's,
-/// which is derived from its key: only against a message sent in the same
-/// millisecond can that one be out of place.
+/// The order messages were sent in: by `sent_at`, then by the daemon's send
+/// sequence (MAR-162), then by id. The sequence is what makes it total within
+/// a millisecond: every send through the shim carries a key, and a keyed
+/// send's id is derived from it (UUIDv5), so ids alone put same-millisecond
+/// sends in no particular order. A row from an older daemon has no sequence
+/// and sorts before a sequenced one in the same millisecond, then by id.
 #[must_use]
 pub fn send_order(a: &Message, b: &Message) -> std::cmp::Ordering {
-    (a.sent_at, a.id.0.as_ref()).cmp(&(b.sent_at, b.id.0.as_ref()))
+    (a.sent_at, a.seq, a.id.0.as_ref()).cmp(&(b.sent_at, b.seq, b.id.0.as_ref()))
 }
 /// The most one read returns.
 pub const MAX_LIMIT: u32 = 500;
@@ -292,6 +304,7 @@ impl CommandHandler for ReadMessages {
                     }),
                 from_kind: m.from_kind.clone(),
                 from_machine: m.from_machine.clone(),
+                seq: m.seq,
             })
             .collect();
 
