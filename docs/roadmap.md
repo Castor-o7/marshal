@@ -1129,3 +1129,30 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   pongs included (captured by default), so a watchdog could reconnect (`set_address(None)`, then the address
   again) once nothing has arrived for a few seconds while pings go out. That's unbuilt and untested. The first
   thing to check is what such a reconnect does to commands in flight.
+- [ ] **MAR-167: The shim reconnects a connection it has heard nothing on, so a send's one resend reaches a live
+  daemon.** MAR-166's limit, recorded at its verify: a dead connection can still read as connected for the whole 5 s
+  wait (half-open, the shim awake, the kernel not yet given up), so the resend goes down it too and the caller is told
+  "result unknown". myko's client pings every second and never checks for the pong. Done when: the shim watches
+  myko's `last_message`, which every frame received sets, pongs included. When nothing has arrived for 5 s on a
+  connection that looks up, it drops the connection and connects again. It can't storm:
+  - silence counts only while connected, when myko's pings go out;
+  - it counts only after the first 5 s of a connection, and of a wake, which is seen as the wall clock running ahead
+    of the monotonic one;
+  - at most one reconnect is made per 30 s.
+
+  Each reconnect is one log line saying how long it had heard nothing, with its number since start. The health file's
+  `watchdog=N` carries the count, and `marshal-shim doctor` reports it for each running shim. A send's wait for its
+  next connection follows every status from the moment it began, not a poll, so a reconnect quicker than a poll, or
+  made before the timeout, counts as new and the resend goes at once. Tested against a real myko server through a
+  proxy:
+  - a connection that goes deaf and is never cut is reconnected once, with one message stored and a real result;
+  - without the watchdog, the same connection leaves "result unknown";
+  - a daemon answering 3 s late, and a quiet live connection, are never reconnected in 15 s, and the late one's send
+    is answered first time.
+- [x] **Considered and declined (lucid-stag, 12-20): marking an operator's other sessions usage-limited when one is.**
+  From rugged-gull's second read of MAR-165: the limit is the account's, but it's marked per session, so another
+  idle session of the same operator is woken once into the limit before its own `StopFailure` marks it. Declined:
+  Marshal knows an operator and a host, not an account, and holding mail for a session that isn't actually limited
+  is worse than one wasted wake. A sibling woken into the limit marks itself, and MAR-82 re-offers the mail it
+  didn't confirm. The cheaper thing that would help, not yet built: when one of an operator's sessions is marked,
+  the roster and Rally may say "others of this operator are probably limited too", without changing delivery.

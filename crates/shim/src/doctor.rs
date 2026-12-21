@@ -450,6 +450,85 @@ fn render(f: &Finding) -> String {
     }
 }
 
+/// How recent a session's health file must be for its shim to count as
+/// running: the publisher rewrites it every few seconds.
+const HEALTH_FRESH: Duration = Duration::from_secs(60);
+
+/// `(session id, health line)` for each shim on this machine whose health file
+/// is fresh.
+fn running_shims_health() -> Vec<(String, String)> {
+    let mut dirs: Vec<std::path::PathBuf> = crate::config_file_candidates("x")
+        .into_iter()
+        .filter_map(|p| p.parent().map(std::path::Path::to_path_buf))
+        .collect();
+    dirs.dedup();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_prefix("health-") else {
+                continue;
+            };
+            let fresh = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age < HEALTH_FRESH);
+            if fresh && let Ok(line) = std::fs::read_to_string(entry.path()) {
+                out.push((id.to_string(), line.trim().to_string()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// MAR-167: how many times each running shim has reconnected a connection it
+/// heard nothing on, from the `watchdog=N` in its health line. Never a
+/// failure: a reconnect is the watchdog working; the count is for whoever
+/// is counting them after a deploy.
+pub fn watchdog_check(shims: &[(String, String)]) -> Finding {
+    const CHECK: &str = "watchdog";
+    if shims.is_empty() {
+        return Finding::ok(CHECK, "no shim running here");
+    }
+    let mut total = 0_u64;
+    let mut older = 0;
+    let mut lines = Vec::new();
+    for (id, health) in shims {
+        let short: String = id.chars().take(8).collect();
+        match health
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix("watchdog="))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            Some(n) => {
+                total += n;
+                lines.push(format!("{short} {n}"));
+            }
+            None => older += 1,
+        }
+    }
+    let mut detail = format!(
+        "{total} reconnect(s) of a silent connection since each shim started ({})",
+        if lines.is_empty() {
+            "none reports it".to_string()
+        } else {
+            lines.join(", ")
+        }
+    );
+    if older > 0 {
+        detail.push_str(&format!(
+            "; {older} shim(s) from before MAR-167 don't report it"
+        ));
+    }
+    Finding::ok(CHECK, detail)
+}
+
 pub async fn run() -> Result<()> {
     let mut findings = vec![path_check(
         std::env::current_exe().ok().as_deref(),
@@ -492,6 +571,7 @@ pub async fn run() -> Result<()> {
         mcp_sources.push(Source::new(".mcp.json", &v["mcpServers"]));
     }
     findings.extend(claude_wiring_from(&settings_sources, &mcp_sources));
+    findings.push(watchdog_check(&running_shims_health()));
     for f in &findings {
         println!("{}", render(f));
     }
@@ -506,6 +586,31 @@ pub async fn run() -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// MAR-167: doctor sums the running shims' watchdog reconnects, names
+    /// each, and says which shims are too old to report it.
+    #[test]
+    fn doctor_reports_the_watchdog_reconnects() {
+        assert_eq!(watchdog_check(&[]).detail, "no shim running here");
+        let shims = vec![
+            (
+                "aaaaaaaa-1111".to_string(),
+                "ok link=up watchdog=0".to_string(),
+            ),
+            (
+                "bbbbbbbb-2222".to_string(),
+                "ok link=up watchdog=2".to_string(),
+            ),
+            ("cccccccc-3333".to_string(), "ok link=up".to_string()),
+        ];
+        let f = watchdog_check(&shims);
+        assert_eq!(f.level, Level::Ok);
+        assert_eq!(
+            f.detail,
+            "2 reconnect(s) of a silent connection since each shim started (aaaaaaaa 0, bbbbbbbb 2); \
+             1 shim(s) from before MAR-167 don't report it"
+        );
+    }
 
     fn hooks_json() -> Value {
         let text = include_str!("../../../plugins/marshal-shim/hooks/hooks.json");
