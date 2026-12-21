@@ -21,7 +21,7 @@ use marshal_entities::{
     JoinRoomResult, LeaveRoom, LeaveRoomResult, MessageId, ReadMessages, ReadMessagesResult, Room,
     RoomId, RoomMember, SendMessage, SendMessageResult, Session, SessionId, SetSessionCurrentTask,
 };
-use myko::client::MykoClient;
+use myko::client::{ConnectionStatus, MykoClient};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -483,13 +483,11 @@ async fn send_message(host: &ToolHost, args: &Value) -> Result<ToolOutcome, Tool
         as_session,
         idempotency_key: Some(key.clone()),
     };
-    let cell = host
-        .client
-        .send_command::<SendMessage, SendMessageResult>(&cmd);
-    let result = await_command(cell, REQUEST_TIMEOUT)
-        .await
-        .map_err(|e| ToolError::invalid_params(retry_hint(e, &key)))?;
+    let (result, resent) = send_keyed(host, &cmd, &key, ReplyWait::DEFAULT).await?;
     let mut out = send_message_output(&result);
+    if let Some(resent) = resent {
+        out["resent"] = resent.to_json();
+    }
     explain_inbox_delivery_once(
         &mut out,
         result.effective_live_push(),
@@ -552,16 +550,217 @@ fn explain_inbox_delivery_once(
     }
 }
 
+/// How long a keyed send waits for its reply, and then for the shim's next
+/// connection before its one resend (MAR-166).
+#[derive(Debug, Clone, Copy)]
+struct ReplyWait {
+    reply: Duration,
+    connection: Duration,
+    poll: Duration,
+}
+
+impl ReplyWait {
+    /// On 12-20 a Mac slept 6 s after one of its sends went out, and its shim had a
+    /// new connection 2 s after the next wake: 5 s covers that with room.
+    const DEFAULT: Self = Self {
+        reply: REQUEST_TIMEOUT,
+        connection: Duration::from_secs(5),
+        poll: Duration::from_millis(50),
+    };
+}
+
+/// What a send's one resend went through, for its output.
+#[derive(Debug, Clone)]
+struct Resent {
+    first_error: String,
+    wait: ConnectionWait,
+}
+
+impl Resent {
+    fn to_json(&self) -> Value {
+        json!({
+            "why": self.first_error,
+            "waited_for_connection_ms": duration_ms(self.wait.waited),
+            "connection_wait_limit_ms": duration_ms(self.wait.limit),
+            "new_connection": self.wait.new_connection,
+            "note": "No reply came to the first try, so it was sent once more with the same \
+                     idempotency key and body. If the first try had been stored, this is that \
+                     message's result and nothing was stored twice.",
+        })
+    }
+}
+
+fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Send `cmd`, and if its reply never comes (timed out, or its handler
+/// dropped), wait for the shim's next connection and send it once more with the
+/// same key and body (MAR-166). The daemon answers a keyed send it already
+/// stored with that message and stores nothing, so this is one message either
+/// way. A reply lost twice says the result is unknown and how to check it.
+///
+/// On 12-20 a Mac slept just after a send went out: the daemon stored it
+/// in 2.5 s, but the reply died with the connection, and the agent was told
+/// "daemon unresponsive" and resent with new text, making a second copy.
+async fn send_keyed(
+    host: &ToolHost,
+    cmd: &SendMessage,
+    key: &str,
+    wait: ReplyWait,
+) -> Result<(SendMessageResult, Option<Resent>), ToolError> {
+    let send = || {
+        host.client
+            .send_command::<SendMessage, SendMessageResult>(cmd)
+    };
+    let first_error = match await_command(send(), wait.reply).await {
+        Ok(result) => return Ok((result, None)),
+        Err(e) if reply_lost(&e) => e,
+        Err(e) => return Err(ToolError::invalid_params(e)),
+    };
+    let connected = || {
+        matches!(
+            host.client.connection_status_sync(),
+            ConnectionStatus::Connected(_)
+        )
+    };
+    let conn = wait_for_next_connection(connected, wait.connection, wait.poll).await;
+    if !conn.connected {
+        return Err(ToolError::invalid_params(result_unknown(
+            &first_error,
+            &format!(
+                "and no connection to the daemon came back within {} ms to send it again",
+                duration_ms(conn.limit)
+            ),
+            key,
+        )));
+    }
+    // A new connection has no session bound to it until the shim's
+    // registration lands; a resend before that would be refused. Not under
+    // Codex: the caller is named by `asSession`, and the shim's own row is a
+    // placeholder it must never register.
+    if !host.is_codex {
+        wait_until_registered(host).await;
+    }
+    log::warn!(
+        "[marshal-shim] send_message got no reply ({first_error}); sending it once more with the same idempotency key"
+    );
+    match await_command(send(), wait.reply).await {
+        Ok(result) => Ok((
+            result,
+            Some(Resent {
+                first_error,
+                wait: conn,
+            }),
+        )),
+        Err(second) => {
+            // Never pass a refusal through as it is: an unbound one would make
+            // `as_registered` run the whole send again, under a new key.
+            let why = if reply_lost(&second) {
+                format!(
+                    "nor to one resend after a {} ms wait for a connection ({second})",
+                    duration_ms(conn.waited)
+                )
+            } else if is_unbound_refusal(&second) {
+                "and one resend was refused because the new connection had no session bound to \
+                 it yet"
+                    .to_string()
+            } else {
+                format!("and one resend was refused: {second}")
+            };
+            Err(ToolError::invalid_params(result_unknown(
+                &first_error,
+                &why,
+                key,
+            )))
+        }
+    }
+}
+
+/// What a keyed send says when no reply came even after its one resend.
+fn result_unknown(first_error: &str, then: &str, key: &str) -> String {
+    format!(
+        "result unknown: it may already have been sent. No reply came to the first try \
+         ({first_error}), {then}. To check, resend with idempotency_key `{key}` and the same \
+         `to`, `body` and `response_required`: that can't make a second copy."
+    )
+}
+
+/// Whether a command's reply never came: it may have run all the same.
+fn reply_lost(error: &str) -> bool {
+    error.starts_with(TIMED_OUT) || error == RESPONSE_DROPPED
+}
+
+/// What the wait for the shim's next connection found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConnectionWait {
+    waited: Duration,
+    limit: Duration,
+    /// A connection came up after one was seen down during the wait.
+    new_connection: bool,
+    /// Connected when the wait ended.
+    connected: bool,
+}
+
+/// Wait up to `limit` for a new connection: one that comes up after the shim
+/// saw it down. A connection that stays up all the while may be a live one
+/// with a slow daemon, or a dead one not yet noticed; the resend goes on it
+/// anyway at the limit, since a keyed resend can't duplicate.
+async fn wait_for_next_connection(
+    connected: impl Fn() -> bool,
+    limit: Duration,
+    poll: Duration,
+) -> ConnectionWait {
+    let start = std::time::Instant::now();
+    let mut saw_down = false;
+    loop {
+        let up = connected();
+        let waited = start.elapsed();
+        if up && saw_down {
+            return ConnectionWait {
+                waited,
+                limit,
+                new_connection: true,
+                connected: true,
+            };
+        }
+        saw_down |= !up;
+        if waited >= limit {
+            return ConnectionWait {
+                waited,
+                limit,
+                new_connection: false,
+                connected: up,
+            };
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 /// `await_command`'s error when the response handler went away before a reply.
 const RESPONSE_DROPPED: &str = "command response handler dropped";
 
-/// A send whose reply never came (timed out, or its handler dropped) may still
-/// have arrived, so say how to retry without a duplicate. A refusal is final,
-/// and adds nothing.
-fn retry_hint(error: String, key: &str) -> String {
-    if error.starts_with("command timed out") || error == RESPONSE_DROPPED {
+/// How `await_command`'s timeout begins.
+const TIMED_OUT: &str = "command timed out";
+
+/// A write whose reply never came, and which is safe to repeat: it sets state
+/// rather than adding to it.
+fn repeat_hint(error: String) -> String {
+    if reply_lost(&error) {
+        format!("{error}. It may have been done all the same; repeating it is safe.")
+    } else {
+        error
+    }
+}
+
+/// A broadcast whose reply never came. It carries no idempotency key, so a
+/// resend can make a second copy: say how to check first.
+fn broadcast_hint(error: String, room: &str) -> String {
+    if reply_lost(&error) {
         format!(
-            "{error}. The message may still have been delivered. To retry safely, send the same `to`, `body` and `response_required` with idempotency_key `{key}`."
+            "result unknown: it may already have been sent ({error}). A broadcast carries no \
+             idempotency key, so sending it again can make a second copy: look for it in \
+             marshal://messages?room={room}&sent=true first."
         )
     } else {
         error
@@ -618,7 +817,7 @@ async fn broadcast(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolErr
         .send_command::<BroadcastMessage, BroadcastMessageResult>(&cmd);
     let result = await_command(cell, REQUEST_TIMEOUT)
         .await
-        .map_err(ToolError::invalid_params)?;
+        .map_err(|e| ToolError::invalid_params(broadcast_hint(e, &to_room)))?;
     Ok(ToolOutcome::Json(broadcast_message_output(&result)))
 }
 
@@ -688,7 +887,7 @@ async fn join_room(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolErr
     let cell = host.client.send_command::<JoinRoom, JoinRoomResult>(&cmd);
     let result = await_command(cell, REQUEST_TIMEOUT)
         .await
-        .map_err(ToolError::invalid_params)?;
+        .map_err(|e| ToolError::invalid_params(repeat_hint(e)))?;
     Ok(ToolOutcome::Json(json!(result)))
 }
 
@@ -701,7 +900,7 @@ async fn leave_room(host: &ToolHost, args: &Value) -> Result<ToolOutcome, ToolEr
     let cell = host.client.send_command::<LeaveRoom, LeaveRoomResult>(&cmd);
     let result = await_command(cell, REQUEST_TIMEOUT)
         .await
-        .map_err(ToolError::invalid_params)?;
+        .map_err(|e| ToolError::invalid_params(repeat_hint(e)))?;
     Ok(ToolOutcome::Json(json!(result)))
 }
 
@@ -724,7 +923,7 @@ async fn ack_messages(host: &ToolHost, args: &Value) -> Result<ToolOutcome, Tool
         .send_command::<AckMessages, AckMessagesResult>(&cmd);
     let result = await_command(cell, REQUEST_TIMEOUT)
         .await
-        .map_err(ToolError::invalid_params)?;
+        .map_err(|e| ToolError::invalid_params(repeat_hint(e)))?;
     Ok(ToolOutcome::Json(json!(result)))
 }
 
@@ -1110,8 +1309,10 @@ where
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(RESPONSE_DROPPED.to_string()),
+        // Not "daemon unresponsive": on 12-20 the daemon had answered in
+        // 2.5 s and the reply died with a connection the Mac's sleep broke.
         Err(_) => Err(format!(
-            "command timed out after {} ms (daemon unresponsive?)",
+            "{TIMED_OUT} after {} ms: no reply came, and the connection may have dropped",
             timeout.as_millis()
         )),
     }
@@ -1268,6 +1469,9 @@ where
         other => other,
     }
 }
+
+#[cfg(test)]
+mod resend_e2e;
 
 #[cfg(test)]
 mod tests {
@@ -1475,7 +1679,7 @@ mod tests {
         WakeStatus,
     };
 
-    fn session(id: &str) -> Arc<Session> {
+    pub(super) fn session(id: &str) -> Arc<Session> {
         Arc::new(Session {
             id: SessionId(Arc::from(id)),
             client_id: None,
@@ -1508,16 +1712,85 @@ mod tests {
         })
     }
 
+    /// MAR-166: a lost reply is a timeout or a dropped handler; a refusal is
+    /// an answer.
     #[test]
-    fn a_timeout_says_how_to_retry_and_a_refusal_does_not() {
-        let timeout = retry_hint("command timed out after 10000 ms".to_string(), "k1");
-        assert!(timeout.contains("idempotency_key `k1`"), "{timeout}");
-        let dropped = retry_hint(RESPONSE_DROPPED.to_string(), "k2");
-        assert!(dropped.contains("idempotency_key `k2`"), "{dropped}");
-        assert_eq!(
-            retry_hint("no such session".to_string(), "k1"),
-            "no such session"
+    fn a_lost_reply_is_told_from_a_refusal() {
+        let timeout = format!("{TIMED_OUT} after 10000 ms: no reply came");
+        assert!(reply_lost(&timeout));
+        assert!(reply_lost(RESPONSE_DROPPED));
+        assert!(!reply_lost("no such session"));
+        assert!(!reply_lost(&marshal_entities::unregistered_refusal("abc")));
+    }
+
+    /// MAR-166: "result unknown" names the key and how to check, never blames
+    /// the daemon, and is never mistaken for an unbound refusal, which would
+    /// make `as_registered` run the send again under a new key.
+    #[test]
+    fn result_unknown_names_the_key_and_is_not_an_unbound_refusal() {
+        let text = result_unknown(
+            "command timed out after 10000 ms: no reply came",
+            "nor to one resend",
+            "k1",
         );
+        assert!(
+            text.starts_with("result unknown: it may already have been sent"),
+            "{text}"
+        );
+        assert!(text.contains("idempotency_key `k1`"), "{text}");
+        assert!(text.contains("can't make a second copy"), "{text}");
+        assert!(!text.contains("unresponsive"), "{text}");
+        assert!(!is_unbound_refusal(&text), "{text}");
+    }
+
+    /// MAR-166: a broadcast has no key, so a lost reply says a resend can
+    /// duplicate and where to look; the state-setting writes say repeating is
+    /// safe. A refusal passes through as it is.
+    #[test]
+    fn the_unkeyed_writes_say_what_a_repeat_would_do() {
+        let lost = format!("{TIMED_OUT} after 10000 ms: no reply came");
+        let b = broadcast_hint(lost.clone(), "team");
+        assert!(b.starts_with("result unknown"), "{b}");
+        assert!(b.contains("second copy"), "{b}");
+        assert!(b.contains("marshal://messages?room=team&sent=true"), "{b}");
+        assert_eq!(
+            broadcast_hint("no such room".into(), "team"),
+            "no such room"
+        );
+        let r = repeat_hint(lost);
+        assert!(r.contains("repeating it is safe"), "{r}");
+        assert_eq!(repeat_hint("not a member".into()), "not a member");
+    }
+
+    /// MAR-166: the wait for the next connection ends as soon as one comes up
+    /// after being seen down, and otherwise at its limit, saying whether the
+    /// shim is connected then.
+    #[tokio::test]
+    async fn the_wait_for_the_next_connection_is_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let poll = Duration::from_millis(5);
+        let limit = Duration::from_millis(300);
+
+        // Up (the old, dead one), down, then up again: a new connection.
+        let calls = AtomicUsize::new(0);
+        let wait = wait_for_next_connection(
+            || !matches!(calls.fetch_add(1, Ordering::SeqCst), 1..=3),
+            limit,
+            poll,
+        )
+        .await;
+        assert!(wait.new_connection && wait.connected, "{wait:?}");
+        assert!(wait.waited < limit, "{wait:?}");
+
+        // Up throughout: resent on it at the limit.
+        let wait = wait_for_next_connection(|| true, limit, poll).await;
+        assert!(!wait.new_connection && wait.connected, "{wait:?}");
+        assert!(wait.waited >= limit, "{wait:?}");
+
+        // Down throughout: not resent.
+        let wait = wait_for_next_connection(|| false, limit, poll).await;
+        assert!(!wait.new_connection && !wait.connected, "{wait:?}");
+        assert_eq!(wait.limit, limit);
     }
 
     #[test]
@@ -1837,7 +2110,7 @@ mod tests {
         for other in [
             "no session matches 'x' (by id, nickname, operator, or id-prefix) — check marshal://roster",
             "no recipient: `to` is empty; name a session by nickname, id or operator email (see marshal://roster)",
-            "command timed out after 15000 ms (daemon unresponsive?)",
+            "command timed out after 15000 ms: no reply came, and the connection may have dropped",
         ] {
             assert!(!is_unbound_refusal(other), "{other}");
         }
