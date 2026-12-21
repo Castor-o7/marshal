@@ -1131,3 +1131,53 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   path part without `.git` is the project; with no such remote the folder's name stays; a fork reads as its own
   repository's name (the upstream's, unless the fork was renamed); tested on a real clone in a team-named folder,
   with an upstream remote, a fork and a renamed fork, and on the URL forms git takes.
+- [ ] **MAR-166: A send whose reply never came is sent once more on the next connection, and is one message.** On 12-20
+  a Mac slept 6 s after one of its agents sent a message. The daemon stored it in 2.5 s, but its reply died with the
+  connection, which the daemon's kernel dropped 16 minutes later. When the Mac woke, the shim's 10 s had run out. The
+  clock wasn't to blame: Rust's `Instant` on macOS stops during sleep, so the 10 s were time awake. The shim said
+  "daemon unresponsive", and the agent resent with new text, making a second copy. Done when: a `send_message` that times
+  out, or whose reply handler is dropped, waits up to 5 s for the shim's next connection. That is one seen to come up
+  after being seen down, or the same one at the limit. It then waits for the session's registration and sends once
+  more with the same idempotency key and body. The daemon answers a keyed send it already stored with that message, so
+  this is one message and a real result either way. The output's `resent` says why, how long it waited, the limit and
+  whether the connection was new. Only if no connection comes back, or the resend also gets no reply or is refused,
+  does it say "result unknown: it may already have been sent", naming the key and that a resend with it can't make a
+  second copy. That text is never an unbound refusal, which would make the write run again under a new key. The
+  timeout no longer says "daemon unresponsive". `broadcast` carries no key, so it isn't resent: a lost reply says the
+  result is unknown, that a resend can duplicate, and to look in `marshal://messages?room=…&sent=true` first.
+  `join_room`, `leave_room` and `ack_messages` set state, so theirs says repeating is safe. `set_status` doesn't wait
+  for a reply. Tested against a real myko server through a proxy that swallows the reply and then cuts the
+  connection: one message in the store, the stored message's result returned. A resend under another key fails that
+  test with two. With the daemon shut down: the "unknown" text with the key. Not done here, upstream's: myko's client
+  pings every second and never checks for a pong, so a dead socket goes unnoticed until the kernel gives up, about
+  16 minutes. The shim could notice sooner on its own. myko sets `last_message` on every frame it receives,
+  pongs included (captured by default), so a watchdog could reconnect (`set_address(None)`, then the address
+  again) once nothing has arrived for a few seconds while pings go out. That's unbuilt and untested. The first
+  thing to check is what such a reconnect does to commands in flight.
+- [ ] **MAR-167: The shim reconnects a connection it has heard nothing on, so a send's one resend reaches a live
+  daemon.** MAR-166's limit, recorded at its verify: a dead connection can still read as connected for the whole 5 s
+  wait (half-open, the shim awake, the kernel not yet given up), so the resend goes down it too and the caller is told
+  "result unknown". myko's client pings every second and never checks for the pong. Done when: the shim watches
+  myko's `last_message`, which every frame received sets, pongs included. When nothing has arrived for 5 s on a
+  connection that looks up, it drops the connection and connects again. It can't storm:
+  - silence counts only while connected, when myko's pings go out;
+  - it counts only after the first 5 s of a connection, and of a wake, which is seen as the wall clock running ahead
+    of the monotonic one;
+  - at most one reconnect is made per 30 s.
+
+  Each reconnect is one log line saying how long it had heard nothing, with its number since start. The health file's
+  `watchdog=N` carries the count, and `marshal-shim doctor` reports it for each running shim. A send's wait for its
+  next connection follows every status from the moment it began, not a poll, so a reconnect quicker than a poll, or
+  made before the timeout, counts as new and the resend goes at once. Tested against a real myko server through a
+  proxy:
+  - a connection that goes deaf and is never cut is reconnected once, with one message stored and a real result;
+  - without the watchdog, the same connection leaves "result unknown";
+  - a daemon answering 3 s late, and a quiet live connection, are never reconnected in 15 s, and the late one's send
+    is answered first time.
+- [x] **Considered and declined (lucid-stag, 12-20): marking an operator's other sessions usage-limited when one is.**
+  From rugged-gull's second read of MAR-165: the limit is the account's, but it's marked per session, so another
+  idle session of the same operator is woken once into the limit before its own `StopFailure` marks it. Declined:
+  Marshal knows an operator and a host, not an account, and holding mail for a session that isn't actually limited
+  is worse than one wasted wake. A sibling woken into the limit marks itself, and MAR-82 re-offers the mail it
+  didn't confirm. The cheaper thing that would help, not yet built: when one of an operator's sessions is marked,
+  the roster and Rally may say "others of this operator are probably limited too", without changing delivery.
