@@ -421,6 +421,7 @@ fn a_stale_broadcast_does_not_wake_anyone() {
         sent_at: old,
         from_kind: None,
         from_machine: None,
+        seq: None,
     };
     let event = MEvent::from_item(&m, MEventType::SET, &Uuid::new_v4().to_string());
     ctx.apply_event_batch(vec![event])
@@ -455,6 +456,7 @@ fn broadcast_aged(ctx: &MykoServerContext, age_ms: i64, body: &str) -> marshal_e
         sent_at: chrono::Utc::now().timestamp_millis() - age_ms,
         from_kind: None,
         from_machine: None,
+        seq: None,
     };
     let event = MEvent::from_item(&m, MEventType::SET, &Uuid::new_v4().to_string());
     ctx.apply_event_batch(vec![event])
