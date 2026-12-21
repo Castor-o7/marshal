@@ -724,6 +724,12 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   answer is TLS and pairing (`--tls`), so it waits until that is scheduled (B5/B6). Done when: decided
   with the operator, either Murph runs `--tls` with its machines paired, or plain mode's hook listener
   refuses registrations from outside an allow list, with a test of each refusal.
+- [x] **MAR-157: The threat model says what plain mode's hook listener can and can't refuse.** For
+  MAR-116: by address only (the TCP peer, or a front's `X-Marshal-Peer` from loopback), never by the
+  declared operator, host, cwd or harness. On the operator's daemon host the address check is the
+  host firewall's list of client addresses, which has to follow a client whose DHCP address isn't
+  reserved. A host with no firewall has none, and MAR-116 stays the operator's call. A doc line, not a daemon change: an allow list
+  in the daemon would be a second copy of the firewall's.
 - [x] **MAR-127: The hook listener logs each new session it registers.** The first step toward MAR-116:
   log, don't refuse. A hook request that creates a session row leaves one line with its peer address
   and what it declared (operator, host, harness, cwd, route, and the pairing name under `--tls`), 20 lines
@@ -955,6 +961,17 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   counting those left out, through MAR-147's limiter, kept separately from its raw-event refusals.
   Plain mode can't do it (threat model). A row whose host gives it to someone else keeps MAR-145's
   own line.
+- [x] **MAR-160: Under auth, the roster says what the daemon refused in the last hour.** myko sends
+  no reply to a refused event, so an old client (v0.60.2's plugins, a console from before MAR-143)
+  under auth just doesn't appear, and only the journal says why. `SessionBinding` tallies its
+  refusals per principal and kind (MAR-147's raw Session writes, MAR-155's writes to a session not
+  held), and the cleanup sweep writes them as daemon-owned `Refusal` rows, each at most once a
+  minute. `marshal-shim roster` lists them as `refused_last_hour` (`null` from an older daemon), and
+  the TUI's header notes the latest two. Every field is the daemon's own: the principal as it names
+  it (`unpaired` for no principal), fixed kind and advice strings, no session id. Bounded at 1024
+  pairs, gone an hour after their last refusal, possibly forgotten by a restart; none in plain mode.
+  A client check of its own row was weighed and left: the clients refused are old builds that can't
+  gain one.
 - [ ] **MAR-145: Who holds each session survives a daemon restart.** From the 12-18 TLS and pairing rehearsal,
   which showed MAR-83's gap happening: after a restart, before a parked remote session's next hook, a host
   session posing as it was accepted, and the owner's own hook was then refused. lucid-stag made it a blocker for
@@ -1049,3 +1066,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   the repository's room when it moved into one. Done when: the shim names the project from `git rev-parse
   --git-common-dir` (local, the same for a fork): a checkout or any of its linked worktrees reads as the repository,
   a submodule as itself, a bare repository without its `.git`; tested on a real linked worktree from a subdirectory.
+- [ ] **MAR-159: A separate clone reads as its remote's repository name, not its folder's.** The limit recorded on
+  MAR-156: a separate clone (not a linked worktree) in a team-named folder has its own common git dir, named for that
+  folder, so the cockpit showed `ygg-soaring-oasis` as a project. Done when: where a remote names the repository (the
+  branch's upstream remote, else the one remote, else `origin`, read from local config only, no network), its last
+  path part without `.git` is the project; with no such remote the folder's name stays; a fork reads as its own
+  repository's name (the upstream's, unless the fork was renamed); tested on a real clone in a team-named folder,
+  with an upstream remote, a fork and a renamed fork, and on the URL forms git takes.

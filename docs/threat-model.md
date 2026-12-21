@@ -128,6 +128,16 @@ that header only from a loopback peer, so another machine can't name an address 
 process on the daemon's host could, as it could post anything else there. Under `--tls` the
 pairing name still says which machine it is.
 
+What plain mode can refuse, then, is an address and nothing else (MAR-157): the TCP peer, or the
+`X-Marshal-Peer` a front sets, believed only from loopback. It can't refuse by identity: the
+operator, host, cwd and harness in a hook request are declared, and anything that can reach the port
+can declare any of them. On the operator's daemon host the address check is the host firewall, not
+the daemon: it admits the daemon's ports only from loopback and a named list of client addresses.
+Where those addresses come from DHCP without a reservation, the rule has to follow a client when its
+address moves, or that client is shut out and whatever takes the old address is let in. A host
+running the daemon with no such firewall has no check at all. MAR-116 stays open as the operator's choice
+between `--tls` with pairing and an allow list in the daemon itself.
+
 Every session is named in the journal, whichever way it registers first: a session whose first
 hook creates its row gets `[hook] new session`, and one whose MCP shim registers over the
 WebSocket first gets the front's `[front] #N from PEER is session SID` (its later hooks find the
@@ -219,7 +229,13 @@ Honest, and each with where it closes.
   doesn't hold (a setter, a leave or delete, `asSession`, a register of another's id, or a
   `Message`, `MessageRead`, `RoomMember` or `WakeWatcher` naming it) is a journal line saying who
   tried, what and on which session, without naming the holder: one per principal a minute, the next
-  counting those left out (MAR-155).
+  counting those left out (MAR-155). Both kinds also reach the roster (MAR-160): a daemon-owned
+  `Refusal` row per principal and kind, with this hour's count and fixed advice, which
+  `marshal-shim roster` lists as `refused_last_hour` and the TUI notes in its header, so an old
+  client that doesn't appear says why where its operator looks. A row names the principal only as
+  the daemon does (a pairing name, `this host`, or `unpaired` for a caller with none), never by
+  anything the caller sent, and carries no session id. At most 1024 rows, each gone an hour after its
+  last refusal; a restart may forget them. Plain mode refuses nothing, so it has none.
 - **Run, and not yet run, outside loopback tests.** Run on scratch (12-18): pairing, hooks through
   the front, wakes, a daemon restart and a revoke between two network namespaces joined by a veth
   pair. That covers a paired machine over a real non-loopback link, an IPv6-only link (the

@@ -17,8 +17,8 @@ use crossterm::{
 };
 use hyphae::{Signal, Watchable};
 use marshal_entities::{
-    GetAllMessages, GetAllRoomMembers, GetAllRooms, GetAllSessionNicknames, GetAllSessions,
-    Message, Room, RoomKind, RoomMember, Session, SessionNickname,
+    GetAllMessages, GetAllRefusals, GetAllRoomMembers, GetAllRooms, GetAllSessionNicknames,
+    GetAllSessions, Message, Refusal, Room, RoomKind, RoomMember, Session, SessionNickname,
 };
 use myko::{
     client::{ConnectionStatus, MykoClient},
@@ -81,6 +81,9 @@ struct StateInner {
     /// Live WebSocket clients. Hook-only sessions have no persistent client;
     /// their recent activity is a separate presence signal.
     live_clients: HashSet<String>,
+    /// What the daemon refused under auth in the last hour (MAR-160): empty in
+    /// plain mode, and from a daemon too old to keep it.
+    refusals: Vec<Arc<Refusal>>,
     connected: bool,
     last_event: Option<String>,
 }
@@ -342,6 +345,16 @@ async fn main() -> Result<()> {
     members_cell.own(members_guard);
     Box::leak(Box::new(members_cell));
 
+    let refusals_cell = client.watch_query::<GetAllRefusals>(GetAllRefusals {});
+    let refusals_state = state.clone();
+    let refusals_guard = refusals_cell.subscribe(move |signal| {
+        if let Signal::Value(value) = signal {
+            refusals_state.update(|s| s.refusals = (**value).clone());
+        }
+    });
+    refusals_cell.own(refusals_guard);
+    Box::leak(Box::new(refusals_cell));
+
     Box::leak(Box::new(client));
 
     let render_state = state.clone();
@@ -473,8 +486,37 @@ fn draw_header(snap: &StateInner, area: Rect, frame: &mut ratatui::Frame) {
             Style::default().fg(Color::DarkGray),
         ),
     ]);
+    let mut line = line;
+    if let Some(refused) = refusals_summary(&snap.refusals) {
+        line.spans.push(Span::raw("  "));
+        line.spans.push(Span::styled(
+            refused,
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
     let p = Paragraph::new(line).block(Block::default().borders(Borders::BOTTOM));
     frame.render_widget(p, area);
+}
+
+/// The header's note of what the daemon refused this hour (MAR-160): the two
+/// latest, each `principal kind ×count`, and how many more. The fields are
+/// the daemon's own; `marshal-shim roster` has the advice for each.
+fn refusals_summary(refusals: &[Arc<Refusal>]) -> Option<String> {
+    if refusals.is_empty() {
+        return None;
+    }
+    let mut latest: Vec<&Arc<Refusal>> = refusals.iter().collect();
+    latest.sort_by(|a, b| b.last_at.cmp(&a.last_at).then(a.id.0.cmp(&b.id.0)));
+    let shown: Vec<String> = latest
+        .iter()
+        .take(2)
+        .map(|r| format!("{} {} ×{}", r.principal, r.kind, r.count))
+        .collect();
+    let more = match latest.len().saturating_sub(2) {
+        0 => String::new(),
+        n => format!(", +{n} more"),
+    };
+    Some(format!("⚠ refused (1h): {}{more}", shown.join(", ")))
 }
 
 /// Shared column layout for the Agents pane — one definition so the
@@ -1050,6 +1092,34 @@ fn format_duration(diff_ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_header_notes_the_latest_refusals() {
+        // MAR-160.
+        use super::{Refusal, refusals_summary};
+        use std::sync::Arc;
+        let r = |principal: &str, kind: &str, count: u64, last_at: i64| {
+            Arc::new(Refusal {
+                id: marshal_entities::RefusalId(Arc::from(format!("{kind}:{principal}"))),
+                principal: principal.into(),
+                kind: kind.into(),
+                advice: String::new(),
+                count,
+                since: 0,
+                last_at,
+            })
+        };
+        assert_eq!(refusals_summary(&[]), None, "plain mode: no note");
+        let three = [
+            r("laptop", "not-held", 2, 50),
+            r("unpaired", "raw-session-write", 14, 90),
+            r("desk", "raw-session-write", 1, 10),
+        ];
+        assert_eq!(
+            refusals_summary(&three).as_deref(),
+            Some("⚠ refused (1h): unpaired raw-session-write ×14, laptop not-held ×2, +1 more")
+        );
+    }
+
     use super::*;
     use marshal_entities::{RoomId, RoomMemberId, SessionId};
     use ratatui::backend::TestBackend;
