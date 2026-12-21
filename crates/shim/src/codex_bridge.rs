@@ -3107,6 +3107,7 @@ mod tests {
             sent_at: 2,
             from_kind: None,
             from_machine: None,
+            seq: None,
         })
     }
 
