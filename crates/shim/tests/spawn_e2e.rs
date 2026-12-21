@@ -314,7 +314,37 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         let _ = self.tmux().arg("kill-server").output();
+        // A fake terminal's processes, if a test failed before they ended on
+        // their own (MAR-168). Those already gone are passed over.
+        for pid in self.terminal_pids().iter().filter(|p| running(p)) {
+            let _ = Command::new("kill").arg(pid).output();
+        }
     }
+}
+
+/// Where `fake_terminal` writes the pids of what it runs, one per line.
+const TERMINAL_PIDS: &str = "terminal-pids";
+
+impl Rig {
+    fn terminal_pids(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join(TERMINAL_PIDS))
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Whether `pid` is a live process. A zombie counts as gone: it holds nothing
+/// open, and it isn't ours to reap.
+fn running(pid: &str) -> bool {
+    Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && !String::from_utf8_lossy(&o.stdout)
+                    .trim_start()
+                    .starts_with('Z')
+        })
 }
 
 fn finish(child: std::process::Child) -> Output {
@@ -698,14 +728,36 @@ fn a_team_with_a_taken_tmux_name_starts_no_one() {
 /// since spawn starts the terminal with stdin at /dev/null. That was never
 /// shown to matter. script's output goes to `terminal-out`, for the failure
 /// message.
+///
+/// The `sleep` that holds stdin open never writes, so nothing would ever end
+/// it. Left running, it and the shell waiting on it kept what the test run
+/// gave them, such as ci-local's target-directory lock, for five minutes after
+/// the tests had passed (MAR-168). So the terminal ends the `sleep` itself once
+/// script exits, and writes its own pid, the `sleep`'s and script's to
+/// `terminal-pids`, so that `Rig`'s drop can end them on any other way out.
 fn fake_terminal(rig: &Rig) -> PathBuf {
     let path = rig.dir.path().join("fake-terminal");
+    let pids = rig.dir.path().join(TERMINAL_PIDS);
     std::fs::write(
         &path,
         format!(
-            "#!/bin/bash\nprintf '%s\\n' \"$@\" > {args}\n[ \"$1\" = -e ] || exit 9\nshift\nexport TERM=xterm-256color\nsleep 300 | script -qfc \"$(printf '%q ' \"$@\")\" /dev/null > {out} 2>&1\n",
+            r#"#!/bin/bash
+printf '%s\n' "$@" > {args}
+[ "$1" = -e ] || exit 9
+shift
+export TERM=xterm-256color
+exec 3< <(exec sleep 300)
+keep=$!
+script -qfc "$(printf '%q ' "$@")" /dev/null <&3 > {out} 2>&1 &
+win=$!
+exec 3<&-
+printf '%s\n' $$ "$keep" "$win" > {pids}.tmp && mv {pids}.tmp {pids}
+wait "$win"
+kill "$keep" 2>/dev/null
+"#,
             args = rig.dir.path().join("terminal-args").display(),
-            out = rig.dir.path().join("terminal-out").display()
+            out = rig.dir.path().join("terminal-out").display(),
+            pids = pids.display(),
         ),
     )
     .unwrap();
@@ -788,6 +840,20 @@ fn window_opens_a_terminal_attached_to_the_tmux_session() {
     assert!(detached.status.success(), "{}", text(&detached));
     thread::sleep(Duration::from_millis(500));
     assert!(rig.has_session("e2e-window"));
+
+    // And the terminal, with everything it started, ends of its own accord:
+    // nothing of it is left holding what the test run gave it (MAR-168).
+    let pids = rig.terminal_pids();
+    assert_eq!(pids.len(), 3, "terminal-pids: {pids:?}");
+    let deadline = Instant::now() + WAIT;
+    while pids.iter().any(|p| running(p)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let left: Vec<&String> = pids.iter().filter(|p| running(p)).collect();
+    assert!(
+        left.is_empty(),
+        "the fake terminal left {left:?} running after its window closed (of {pids:?})"
+    );
 }
 
 #[test]
