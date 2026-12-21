@@ -205,6 +205,12 @@ Honest, and each with where it closes.
   could post hooks for a session it had already registered, unrecorded. Through a front, the hook
   listener takes the client's address from the front's `X-Marshal-Peer`, believed only from
   loopback (MAR-133); the token is what it checks.
+- **A client's bearer stays off the wire in clear.** The shim, `marshal-launch` and (through
+  `marshal-tls`) Rally send this machine's token (`MARSHAL_TOKEN`, the pairing's, or the host's
+  `local-token`) only over TLS or to a loopback address: on myko's WebSocket since MAR-158 (before,
+  the shim's and the launcher's set it on any `ws://`), and on the hooks since MAR-81. A plain
+  daemon elsewhere checks no token, and a host that ever ran `--tls` keeps a `local-token` that
+  would otherwise cross the network in clear to it.
 - **In plain mode, a client may write or delete any Session row, and nothing records it.** A raw
   `Session` SET or DEL from a client, or myko's generated `DeleteSession`/`DeleteSessions`, can
   replace or remove another session's row, and none of them passes the Session write lock

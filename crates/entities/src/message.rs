@@ -151,6 +151,57 @@ pub struct Message {
     /// The sender's machine (`Session::host.name`) at the same moment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_machine: Option<String>,
+
+    /// The daemon's send sequence when it accepted the message (MAR-162):
+    /// strictly increasing within a daemon, and across its restarts while the
+    /// clock doesn't step back ([`next_send_seq`]). It orders messages sent in
+    /// the same millisecond, whose ids don't: a keyed send's id is derived
+    /// from its key (UUIDv5). `None` on rows written by an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+/// The next send sequence number (MAR-162): the larger of the last one plus
+/// one and the wall clock in microseconds, so it increases strictly within
+/// this process and, unless the clock steps back, past every number an
+/// earlier run of the daemon gave out.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn next_send_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now_us = u64::try_from(chrono::Utc::now().timestamp_micros()).unwrap_or(0);
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now_us.max(last + 1);
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
+/// Wall-clock millis for a message's `sent_at`, or the fixed time a test set
+/// with [`fix_message_clock`] (MAR-162).
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn message_now_ms() -> i64 {
+    match FIXED_NOW_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        i64::MIN => chrono::Utc::now().timestamp_millis(),
+        fixed => fixed,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static FIXED_NOW_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// For tests: make every message's `sent_at` `ms`, or the wall clock again
+/// with `None`, process-wide. A test binary that uses it shouldn't share its
+/// process with tests that need the real clock.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn fix_message_clock(ms: Option<i64>) {
+    FIXED_NOW_MS.store(ms.unwrap_or(i64::MIN), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A message body as a live push's `meta.body` carries it (MAR-82): `<` as

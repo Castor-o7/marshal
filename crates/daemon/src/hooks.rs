@@ -1097,7 +1097,8 @@ pub use marshal_entities::ROOM_MAIL_WINDOW_MS;
 
 /// `direct` (the unread direct mail) with `sid`'s unread room broadcasts sent
 /// since `since` added (MAR-108; [`marshal_entities::room_mail_since`] since
-/// MAR-134), oldest first in send order (MAR-148), the whole unread queue,
+/// MAR-134), oldest first in send order (MAR-148, total within a millisecond
+/// since MAR-162), the whole unread queue,
 /// except `everyone`'s, which stay ambient ([`marshal_entities::room_wakes`]). A
 /// broadcast `sid` sent itself is addressed to its own room too, and nobody
 /// reads it, so it's acked here, silently, and never shown.
@@ -1149,9 +1150,7 @@ fn with_room_mail(
             direct.push(m);
         }
     }
-    direct.sort_by(|a, b| {
-        (a.sent_at, a.message_id.0.as_ref()).cmp(&(b.sent_at, b.message_id.0.as_ref()))
-    });
+    direct.sort_by(marshal_entities::view_send_order);
     direct
 }
 

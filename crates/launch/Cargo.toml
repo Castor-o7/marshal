@@ -29,6 +29,8 @@ tokio = { workspace = true }
 myko = { workspace = true }
 hyphae = { workspace = true }
 marshal-entities = { workspace = true }
+# A `--tls` daemon's pin and bearer, as the shim finds them (MAR-158).
+marshal-tls = { workspace = true }
 gethostname = "1"
 uuid = { version = "1", features = ["v4"] }
 

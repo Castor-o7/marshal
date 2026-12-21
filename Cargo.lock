@@ -3028,6 +3028,7 @@ dependencies = [
  "gethostname",
  "hyphae",
  "marshal-entities",
+ "marshal-tls",
  "myko",
  "myko-server",
  "serde",
@@ -3054,6 +3055,7 @@ name = "marshal-shim"
 version = "0.61.0"
 dependencies = [
  "anyhow",
+ "base64",
  "chrono",
  "env_logger",
  "futures-util",
@@ -3063,21 +3065,35 @@ dependencies = [
  "libc",
  "log",
  "marshal-entities",
+ "marshal-tls",
  "myko",
  "myko-server",
  "notify-debouncer-mini",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "socket2",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite",
  "toml",
  "uuid",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "marshal-tls"
+version = "0.61.0"
+dependencies = [
+ "base64",
+ "log",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

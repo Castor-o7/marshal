@@ -516,7 +516,7 @@ removed when a session ends.
 
 Under `--tls`, a client also needs to be paired: see above.
 
-For a daemon started with `--tls`, give the clients `wss://host:6155` and the daemon's fingerprint (`tls/fingerprint` in its state directory) in `MARSHAL_TLS_PIN`, or in a `tls-pin` file beside `daemon-address`. The hooks derive `https://host:6155` from a `wss://` address when a pin is set. A pairing names the daemon's own port for its hooks too, unless `pair-code --hooks` gives another.
+For a daemon started with `--tls`, give the clients `wss://host:6155` and the daemon's fingerprint (`tls/fingerprint` in its state directory) in `MARSHAL_TLS_PIN`, or in a `tls-pin` file beside `daemon-address`. The hooks derive `https://host:6155` from a `wss://` address when a pin is set. A pairing names the daemon's own port for its hooks too, unless `pair-code --hooks` gives another. `marshal-launch` reads the same pin and bearer as the shim (through `marshal-tls`, MAR-158); with no pin for a `wss://` address it still tries the system's certificates, and its "couldn't reach the Marshal daemon" then names the pin or bearer it went without.
 
 With `MARSHAL_TEST` set, a shim never falls back to `localhost:6155` or its hook port: with no address given, it exits with an error instead. It also ignores config files outside the system temp dir. The shim's own tests set it on every shim they start (`crates/shim/tests/support`), so a test can't reach the daemon you're running. Set it yourself for a hand-run check against a throwaway daemon.
 
@@ -527,6 +527,7 @@ With `MARSHAL_TEST` set, a shim never falls back to `localhost:6155` or its hook
 | [`marshal-entities`](crates/entities/) | Shared entity types and the `SendMessage` server command. |
 | [`marshal-daemon`](crates/daemon/) | Coordination daemon — roster store, event log, sweeper. |
 | [`marshal-shim`](crates/shim/) | Stdio MCP shim that bridges Claude Code to the daemon. |
+| [`marshal-tls`](crates/tls-client/) | A client's side of `--tls`: the pin, the bearer and the pinned tunnel, shared by the shim, `marshal-launch` and Rally. |
 | [`marshal-tui`](crates/tui/) | Live terminal dashboard. |
 | [`marshal-ui`](crates/ui/) | Leptos operator dashboard (build target only — not published). |
 | [`@agent-marshal/marshal-pi`](plugins/marshal-pi/) | Pi native session extension. |

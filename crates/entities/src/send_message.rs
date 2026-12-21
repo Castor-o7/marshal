@@ -287,7 +287,7 @@ impl CommandHandler for SendMessage {
 
         let (recipient, to_operator) =
             resolve_recipient(&ctx, &sessions, self.to_session_id.0.as_ref())?;
-        let now = Utc::now().timestamp_millis();
+        let now = crate::message_now_ms();
         let msg = Message {
             response_required: self.response_required,
             id,
@@ -299,6 +299,7 @@ impl CommandHandler for SendMessage {
             sent_at: now,
             from_kind: sender.kind.clone(),
             from_machine: sender.host.as_ref().map(|h| h.name.clone()),
+            seq: Some(crate::next_send_seq()),
         };
 
         // Persist unconditionally: in the pull model the recipient reads

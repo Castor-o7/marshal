@@ -357,6 +357,7 @@ fn unread_mail_is_handed_to_the_successor() {
         sent_at: 1,
         from_kind: None,
         from_machine: None,
+        seq: None,
     };
     let unread = mail("unread");
     let read = mail("read");
@@ -489,6 +490,7 @@ fn a_codex_row_whose_bridge_record_ended_is_taken_over() {
         sent_at: now - 300_000,
         from_kind: None,
         from_machine: None,
+        seq: None,
     };
     ctx.set(&unread).expect("message SET");
 
