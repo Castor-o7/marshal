@@ -1,5 +1,18 @@
 # marshal
 
+> **This is a fork of [ignition-is-go/marshal](https://github.com/ignition-is-go/marshal).** Marshal is
+> Ignition's project, and credit for it goes to them. This fork adds:
+>
+> - **Opt-in security:** TLS with a pinned certificate, one-time pairing for each machine, send and
+>   connection limits, and a list of machines allowed to send.
+> - **Sturdier messages:** a message store that survives restarts without Postgres, sends that are safe
+>   to retry, and unread mail that follows a restarted session.
+> - **Terminal commands:** `marshal-shim spawn` and `spawn-team` start sessions in tmux; `tell` and `all`
+>   message them.
+>
+> The two have diverged: upstream has newer releases with changes this fork doesn't have. The packages on
+> crates.io and npm, and the release downloads, are upstream's. To get this fork, build it from source as below.
+
 A coordination service that lets Claude Code, Codex, Pi, Prime Agent, and
 opencode sessions—on one machine or spread across a network—see each other and
 pass messages. After install, the `roster` resource shows every live session,
@@ -12,13 +25,22 @@ Install the binaries, run the daemon, then wire the harnesses you use.
 
 ### 1. Install the binaries
 
+Build this fork from source. You need Git and a [Rust toolchain](https://rustup.rs):
+
 ```bash
-cargo install marshal-shim marshal-daemon
+cargo install --locked --git https://github.com/Castor-o7/marshal marshal-shim marshal-daemon
 # optional but recommended for visibility into the live roster
-cargo install marshal-tui
+cargo install --locked --git https://github.com/Castor-o7/marshal marshal-tui
 ```
 
+This replaces any `marshal-shim`, `marshal-daemon` or `marshal-tui` Cargo installed before, upstream's included.
+Add `--root <dir>` to install somewhere else.
+
 This puts `marshal-shim` and `marshal-daemon` on your `PATH` (typically `~/.cargo/bin`).
+
+**Upstream's packaged install.** `cargo install marshal-shim`, without `--git`, installs upstream's release from
+crates.io, not this fork. For that, follow [upstream's README](https://github.com/ignition-is-go/marshal#install);
+the steps here may not match it.
 
 ### 2. Start the daemon
 
@@ -65,9 +87,11 @@ A session whose connection drops stays on the roster for a grace before it's rem
 ### 3. Add the plugin in Claude Code
 
 ```text
-/plugin marketplace add ignition-is-go/marshal
+/plugin marketplace add Castor-o7/marshal
 /plugin install marshal-shim@marshal
 ```
+
+Upstream's marketplace is `ignition-is-go/marshal`. Both are named `marshal`, so use one or the other.
 
 Restart the session. From here on, every Claude Code instance pointed at the daemon sees the marshal MCP server and can talk to its peers.
 
@@ -136,7 +160,7 @@ We're submitting marshal for inclusion in the official allowlist; once approved,
 
 ### Pi: native extension
 
-After starting a reachable daemon, install the published
+After starting a reachable daemon, install upstream's published
 [`@agent-marshal/marshal-pi`](https://www.npmjs.com/package/@agent-marshal/marshal-pi)
 package:
 
@@ -163,7 +187,7 @@ tool, configuration, and development reference.
 
 ### Prime Agent: live conversation bridge
 
-Install the Prime Agent extension package after starting a reachable daemon:
+Install upstream's published Prime Agent extension package after starting a reachable daemon:
 
 ```bash
 prime-agent package install npm:@agent-marshal/marshal-prime-agent
@@ -200,6 +224,15 @@ is on `PATH`.
 
 #### 1. Install and wire the shim
 
+To use this fork's shim, build it with Cargo and run its setup command:
+
+```bash
+cargo install --locked --git https://github.com/Castor-o7/marshal marshal-shim
+marshal-shim codex-setup --daemon ws://<marshal-host>:6155
+```
+
+The installers below are upstream's and install upstream's shim, not this fork's.
+
 On Linux x86-64 or macOS, the release installer downloads the correct shim,
 copies it to `~/.local/bin`, adds the Marshal MCP server and lifecycle hooks to
 `~/.codex/config.toml`, seeds the coordination instructions in
@@ -225,14 +258,6 @@ Windows installs the stable copy under
 `%LOCALAPPDATA%\marshal\bin` and adds that directory to the user `PATH`.
 Restart the shell after setup. Both commands are idempotent; rerun them to
 refresh the shim, hooks, or daemon address.
-
-For a source build, install `marshal-shim` with Cargo and run the same setup
-command:
-
-```bash
-cargo install marshal-shim
-marshal-shim codex-setup --daemon ws://<marshal-host>:6155
-```
 
 A normal `codex` launch now gets the Marshal tools and pulls direct messages
 at prompt and tool boundaries. For a message to start a turn while Codex is
