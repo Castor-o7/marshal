@@ -59,9 +59,9 @@ select item_id as session_id, it->>'cwd' as cwd, it->>'kind' as kind,
 from latest where change_type = 'SET' order by last_activity desc nulls last;
 ```
 
-Run it with `psql "host=/run/user/1000/marshal-pg dbname=muster user=joshd" -X -f <file>`, from the
+Run it with `psql "host=/run/user/1000/marshal-pg dbname=muster user=<user>" -X -f <file>`, from the
 query saved to a file. The first result is the verdict. The second lists any session still
-registered, so you know who to move or wait for.
+registered, so you know who to move or wait for. `<user>` here and below is your login name.
 
 ## First run
 
@@ -74,15 +74,15 @@ Run on Murph on 2026-11-09 at 16:42 UTC, while the cutover hadn't started:
 (1 row)
 
 
---------------------------------------+-------------------------------+-------------+------------------------
- 4c68ae48-bd41-4d28-ae3a-195dadcc54ac | /home/joshd/src/marshal-mar58 | interactive | 2026-11-09 10:31:19-05
- 6ddb232c-6851-4d72-bf1e-6a7e2f055fb4 | /home/joshd/src/marshal       | interactive | 2026-11-09 10:08:14-05
- fb9b19bc-389a-44c4-9102-b6311a544ad2 | /home/joshd/src               | interactive | 2026-11-09 10:00:51-05
- dd62da43-c33a-4e51-948b-37d78c33f8ee | /home/joshd/Documents/RustDAW | interactive | 2026-11-09 09:45:59-05
- f24f362c-efa8-4b0f-bf61-56b64936e085 | /home/joshd/Documents/RustDAW | interactive | 2026-11-09 09:44:33-05
- 58aceacf-5cf1-4320-a444-dddd10340848 | /home/joshd/src               | interactive | 2026-11-08 20:43:37-05
- 82fe7350-f7c2-4426-bb32-6c13e227b41e | /home/joshd/Documents/Caster  | interactive | 2026-11-08 19:24:30-05
- 43b14e01-71aa-4443-91bd-2a566e912d43 | /home/joshd/src/muster        | interactive | 
+--------------------------------------+--------------------------------+-------------+------------------------
+ 4c68ae48-bd41-4d28-ae3a-195dadcc54ac | /home/<user>/src/marshal-mar58 | interactive | 2026-11-09 10:31:19-05
+ 6ddb232c-6851-4d72-bf1e-6a7e2f055fb4 | /home/<user>/src/marshal       | interactive | 2026-11-09 10:08:14-05
+ fb9b19bc-389a-44c4-9102-b6311a544ad2 | /home/<user>/src               | interactive | 2026-11-09 10:00:51-05
+ dd62da43-c33a-4e51-948b-37d78c33f8ee | /home/<user>/Documents/RustDAW | interactive | 2026-11-09 09:45:59-05
+ f24f362c-efa8-4b0f-bf61-56b64936e085 | /home/<user>/Documents/RustDAW | interactive | 2026-11-09 09:44:33-05
+ 58aceacf-5cf1-4320-a444-dddd10340848 | /home/<user>/src               | interactive | 2026-11-08 20:43:37-05
+ 82fe7350-f7c2-4426-bb32-6c13e227b41e | /home/<user>/Documents/Caster  | interactive | 2026-11-08 19:24:30-05
+ 43b14e01-71aa-4443-91bd-2a566e912d43 | /home/<user>/src/muster        | interactive | 
 (8 rows)
 
 ```

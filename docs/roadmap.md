@@ -694,7 +694,7 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   jobs run here and why.
 - [ ] **MAR-111: Docs: A remote client's address, and what to check when it can't connect.** From the a1
   outage (2026-12-17): a1 couldn't reach Murph after Murph came back from a reboot on another DHCP address
-  (192.168.1.241 had been taken by another device, so Murph took .245); every shim, 0.60.2 to upstream 0.70.0,
+  (another device had taken the old one); every shim, 0.60.2 to upstream 0.70.0,
   still talked to the live build. Done when: the README's "Configuring the daemon address" gives the shim's
   order (the `daemon-address` file before `MARSHAL_DAEMON_ADDRESS`, so a stale file wins), says a
   `.mcp.json` `env` doesn't reach the hooks, and has a checklist for a remote client that can't connect:
@@ -1118,7 +1118,7 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   `reaches` case, both version directions, `members`).
 - [ ] **MAR-153: `project` and `git_branch` follow the agent's live cwd; a session leaves its old project room.** From
   the 0xF triage (D18; chipper-chipmunk finding 8): `project` and the `project:` rooms came from the launch directory and
-  `git_branch` was found once, so a session started in `~` read `project: joshd` and no branch while working in a
+  `git_branch` was found once, so a session started in `~` read `project: <user>` and no branch while working in a
   repository. And `auto_rooms` joined `project:<basename>` without ever leaving the old one (soaring-oasis's trace: one
   session in 11 project rooms, one per worktree), so an old room's broadcasts still reached it. Done when: the shim
   follows its row's `cwd` (which the hooks keep live), resolves the repository's toplevel when it moves (a worktree's own,
@@ -1203,3 +1203,8 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   secret path. Josh chose the ignore on 2026-12-22. **It's temporary: the real fix is myko moving to rquickjs 0.15**,
   since every myko-server up to 8.1.0 needs 0.12. Done when: `deny.toml` lists it with that reason and a review by
   2027-01-22, and `cargo deny check` passes.
+- [ ] **MAR-171: The docs use placeholders for the home network and login name.** The roadmap named two LAN addresses,
+  and three docs, three test fixtures and a comment held an account's login name and home paths, which readers don't
+  need. Done when: they read `<user>` or a neutral name, each doc whose commands or files use `<user>` says to replace
+  it, the tests that use the fixtures pass, and a search of the tree finds none of the old values. The history is left
+  as it is.

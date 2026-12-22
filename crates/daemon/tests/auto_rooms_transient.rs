@@ -1,7 +1,7 @@
 //! MAR-101: a short-lived sender (`marshal-shim tell`'s `terminal` session, Rally's `service`
 //! session) joins `everyone` only. Before, each send made the daemon create its `op:` and
 //! `project:` rooms, and once the sender was deleted the room sweep deleted them again: on Murph,
-//! `project:rally` and `op:joshd` came and went on every Rally digest.
+//! `project:rally` and `op:someone` came and went on every Rally digest.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ fn session(id: &str, kind: Option<&str>) -> Session {
         "pid": 0,
         "cwd": "/repo",
         "connectedAt": 100,
-        "operator": "joshd",
+        "operator": "someone",
         "project": "rally",
         "kind": kind,
     }))
@@ -118,7 +118,7 @@ fn an_agent_session_still_gets_its_operator_and_project_rooms() {
             rooms_of(&ctx, &id),
             BTreeSet::from([
                 "everyone".to_owned(),
-                "op:joshd".to_owned(),
+                "op:someone".to_owned(),
                 "project:rally".to_owned()
             ])
         );

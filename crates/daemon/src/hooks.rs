@@ -1628,7 +1628,7 @@ mod tests {
         // from operator "codex" that nothing in the journal recorded.
         let ctx = test_ctx();
         let peer: std::net::SocketAddr = "192.0.2.77:50406".parse().unwrap();
-        let body = br#"{"session_id":"mar-127-new","cwd":"/Users/josh/Documents/Caster"}"#;
+        let body = br#"{"session_id":"mar-127-new","cwd":"/Users/someone/Documents/Caster"}"#;
         let hook = |path: &str| {
             with_request(
                 HookRequest {
@@ -1654,7 +1654,7 @@ mod tests {
             "operator \"codex\"",
             "host \"a1\"",
             "harness \"claude\"",
-            "cwd \"/Users/josh/Documents/Caster\"",
+            "cwd \"/Users/someone/Documents/Caster\"",
             "via /hook/prompt-submit",
         ] {
             assert!(line.contains(part), "{part} missing from {line}");
