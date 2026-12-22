@@ -108,13 +108,13 @@ target directory, with the exact launch command the move will use. Neither stand
 `.claude/settings.json` in `~/Documents/Caster` and in `~/src/lamplighter` (or the hooks file, for the
 flags-only option): the five hooks exactly as in MAR-59's section (a), by absolute path.
 
-`.mcp.json` beside it, as in MAR-59:
+`.mcp.json` beside it, as in MAR-59 (replace `<user>` with your login name):
 
 ```json
 {
   "mcpServers": {
     "marshal": {
-      "command": "/home/joshd/.cargo/bin/marshal-shim",
+      "command": "/home/<user>/.cargo/bin/marshal-shim",
       "env": { "MARSHAL_DAEMON_ADDRESS": "ws://127.0.0.1:6155" }
     }
   }
@@ -197,9 +197,9 @@ Found along the way:
   fine: `marshal-shim roster` worked. This is MAR-71 (#79). Until a `marshal-shim` with it is deployed,
   ignore that one line of check 1.
 - **Claude Code's auto-memory is kept per working directory** (the lamplighter's point). A session started
-  in `~/src/lamplighter` reads `~/.claude/projects/-home-joshd-src-lamplighter/memory/`, which the dry run
-  created empty, not `-home-joshd-src/memory/`. The move carries it: step 4 below.
-- The watchman's directory doesn't change, so its memory (`-home-joshd-Documents-Caster`) comes with it.
+  in `~/src/lamplighter` reads `~/.claude/projects/-home-<user>-src-lamplighter/memory/`, which the dry run
+  created empty, not `-home-<user>-src/memory/`. The move carries it: step 4 below.
+- The watchman's directory doesn't change, so its memory (`-home-<user>-Documents-Caster`) comes with it.
 
 Not run yet: checks 4 to 7 for the lamplighter, and any watchman stand-in.
 
@@ -212,17 +212,17 @@ second, when the lamplighter has confirmed it can reach both rosters from its ne
 1. **Drain Muster mail (RAL-122, option A).** The session reads everything in its Muster inbox and acks
    it (`ack_messages`).
 2. **The check.** The Marshal team runs `mail-carryover.md`'s read-only query against the `muster`
-   database, with `psql "host=/run/user/1000/marshal-pg dbname=muster user=joshd" -X`. Expect no row for
+   database, with `psql "host=/run/user/1000/marshal-pg dbname=muster user=<user>" -X`. Expect no row for
    the session's current Muster id. Also look at the **predecessors' ids**: the watchman restarted as
    mellow-weevil on 2026-11-09, so mail to an earlier id may still be unread.
 3. **Announce on Muster first.** The session broadcasts on Muster: its role, that it's moving to Marshal,
    when it'll be back, and how to reach it meanwhile (the lamplighter, or the other role, relays). Say how
    cross-daemon mail works (problem 3).
 4. **Carry the lamplighter's memory (the lamplighter only).** The old memory directory,
-   `~/.claude/projects/-home-joshd-src/memory/`, is **shared** by every session started in `~/src`, so it
+   `~/.claude/projects/-home-<user>-src/memory/`, is **shared** by every session started in `~/src`, so it
    is never moved, linked or edited. Instead, before its restart, the lamplighter names its own entries,
    by file name (at least `lamplighter-role.md`). It copies just those, with `cp`, not `mv`, into
-   `~/.claude/projects/-home-joshd-src-lamplighter/memory/`. Then it writes that directory's `MEMORY.md`
+   `~/.claude/projects/-home-<user>-src-lamplighter/memory/`. Then it writes that directory's `MEMORY.md`
    with one pointer line per copied file, taken from the old index. After the move, the new session reads
    its index and confirms the standing deploy rules are there before it does anything else.
 5. **Restart with Marshal's wiring.** For the watchman, Josh does this step. `/exit`, then the launch command above, from the role's directory.
@@ -241,7 +241,7 @@ The move changes only the two directories. To go back, `/exit` the moved session
 `.claude/settings.json` and `.mcp.json` (or `~/src/lamplighter`), and start it again with plain `claude`. It
 comes back on Muster with the user-wide wiring, which was never touched. Announce the rollback on both
 daemons. Mail sent to it on Marshal stays in the `marshal` database. Read it with `marshal-shim`, or relay
-it by hand. The lamplighter's copied memory stays in `-home-joshd-src-lamplighter`, where nothing reads it.
+it by hand. The lamplighter's copied memory stays in `-home-<user>-src-lamplighter`, where nothing reads it.
 Anything it learned while moved and wants to keep, it copies back by hand.
 
 ## Open questions

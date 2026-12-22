@@ -38,7 +38,8 @@ That's doctor's bug, not the daemon's: `roster` working shows the daemon is fine
 
 ## (a) Setup
 
-Pick an empty directory outside every repository. This kit uses `~/src/marshal-cutover-test`:
+Pick an empty directory outside every repository. This kit uses `~/src/marshal-cutover-test`. In the files
+below, replace `<user>` with your login name: the paths must be absolute.
 
 ```sh
 mkdir -p ~/src/marshal-cutover-test/.claude
@@ -54,29 +55,29 @@ with the same events, `asyncRewake` and timeouts:
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "/home/joshd/.cargo/bin/marshal-shim claude-hook session-start", "timeout": 10 },
-          { "type": "command", "command": "/home/joshd/.cargo/bin/marshal-shim claude-hook wait", "asyncRewake": true, "timeout": 2592000 }
+          { "type": "command", "command": "/home/<user>/.cargo/bin/marshal-shim claude-hook session-start", "timeout": 10 },
+          { "type": "command", "command": "/home/<user>/.cargo/bin/marshal-shim claude-hook wait", "asyncRewake": true, "timeout": 2592000 }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "/home/joshd/.cargo/bin/marshal-shim claude-hook wait", "asyncRewake": true, "timeout": 2592000 }
+          { "type": "command", "command": "/home/<user>/.cargo/bin/marshal-shim claude-hook wait", "asyncRewake": true, "timeout": 2592000 }
         ]
       }
     ],
     "UserPromptSubmit": [
       {
         "hooks": [
-          { "type": "command", "command": "/home/joshd/.cargo/bin/marshal-shim claude-hook prompt-submit", "timeout": 10 }
+          { "type": "command", "command": "/home/<user>/.cargo/bin/marshal-shim claude-hook prompt-submit", "timeout": 10 }
         ]
       }
     ],
     "PostToolUse": [
       {
         "hooks": [
-          { "type": "command", "command": "/home/joshd/.cargo/bin/marshal-shim claude-hook post-tool-use", "timeout": 10 }
+          { "type": "command", "command": "/home/<user>/.cargo/bin/marshal-shim claude-hook post-tool-use", "timeout": 10 }
         ]
       }
     ]
@@ -90,7 +91,7 @@ with the same events, `asyncRewake` and timeouts:
 {
   "mcpServers": {
     "marshal": {
-      "command": "/home/joshd/.cargo/bin/marshal-shim",
+      "command": "/home/<user>/.cargo/bin/marshal-shim",
       "env": { "MARSHAL_DAEMON_ADDRESS": "ws://127.0.0.1:6155" }
     }
   }
@@ -219,7 +220,7 @@ changed, and muster-daemon wasn't touched.
 |---|---|
 | doctor in the test dir | `ok` binary, `ok` claude mcp ("marshal-shim in .mcp.json"), `ok` claude hook ("all five in .claude/settings.json"); **FAIL** daemon: `ws://127.0.0.1:6155 answered HTTP 404 … isn't a Marshal daemon`. The daemon serves its WebSocket at `/myko` only, and doctor probed `/`. That bug is MAR-71 (#79); with it, doctor says `ok daemon accepted a handshake at ws://127.0.0.1:6155/myko` |
 | 1. Only Marshal wired | Pass. `/mcp`: `marshal` (6 tools) and Claude Code's built-in `claude-in-chrome`, and no `muster`. `/hooks`: "5 hooks on 4 events", all `[Project]` |
-| 2. On Marshal's roster | Pass. `elder-caracal /home/joshd/src/marshal-cutover-test waiting bound=True`; not on muster's roster (`muster-shim roster \| grep -c marshal-cutover-test` → 0) |
+| 2. On Marshal's roster | Pass. `elder-caracal /home/<user>/src/marshal-cutover-test waiting bound=True`; not on muster's roster (`muster-shim roster \| grep -c marshal-cutover-test` → 0) |
 | 3. Idle wake | Pass. 13:55:53, `tell` → `in inbox, wake expected but not observed`; the session woke by itself through its Stop hook in a few seconds, and said the message came from a terminal that can't receive replies |
 | 4. Mail survives a restart | **Not shown** (corrected 2026-11-09, found in MAR-73). Token `cutover check: survives restart 1794250728` sent at 13:58:49 while the session was in the foreground loop; daemon restarted at 13:59:08 (PID 603362 → 1195712); after the loop ended at 14:05:01 the session showed the token once. But the `marshal` db has its `MessageRead` (event 1008) at 13:58:49.070, 0.2 s after the send (event 1004) and 19 s *before* the restart: the held wait hook had taken it. So it was never unread in the daemon at the restart. What this does show: taken mail wasn't lost or offered twice across the restart, and the roster afterwards had `elder-caracal … waiting bound=True`, the same nickname |
 | 3 again | Pass. 14:05:55, the idle session woke on `tell` again |
@@ -247,7 +248,7 @@ marshal-shim and marshal-daemon on 98da488 (with MAR-71). The setup was as in (a
 | Step | Result |
 |---|---|
 | doctor | `ok` binary, `ok daemon accepted a handshake at ws://127.0.0.1:6155/myko`, `ok` claude mcp, `ok` claude hook |
-| Session | `aurora-ibis /home/joshd/src/marshal-cutover-test waiting bound=True` after its first reply |
+| Session | `aurora-ibis /home/<user>/src/marshal-cutover-test waiting bound=True` after its first reply |
 | 1. Waiters stopped | 15:13, the two `claude-hook wait` children of the session's `claude` (PID 1630348) sent SIGTERM, leaving the MCP server; roster: `aurora-ibis none True` |
 | 2. Token sent | 15:13:10, `cutover check 4 rerun: unread across restart 1794255190` → `in inbox, wake not observed`; the session didn't wake |
 | 3. Unread before | `Message` event 1189 (created 15:13:10.71), id `01a1c1f1-7ab6-7b93-b529-71d184728a5a`; `MessageRead` for it: **0** |

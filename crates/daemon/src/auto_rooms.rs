@@ -100,7 +100,7 @@ impl CommandHandler for DispatchAutoRooms {
         )];
         // A short-lived sender (a `tell` from a terminal, Rally's digest) joins `everyone` only:
         // its `op:` and `project:` rooms would be made for one send and swept once it's deleted
-        // (MAR-101: on Murph, `project:rally` and `op:joshd` came and went with every digest).
+        // (MAR-101: on Murph, `project:rally` and `op:<user>` came and went with every digest).
         let transient = marshal_entities::is_transient_sender(&session);
         if !transient
             && let Some(op) = session.operator.as_ref()

@@ -790,7 +790,7 @@ mod tests {
     /// The MAR-59 cutover kit's project-local wiring: the five hooks by absolute
     /// path in the project's settings, and the server in `.mcp.json`.
     fn kit() -> (Value, Value) {
-        let shim = "/home/joshd/.cargo/bin/marshal-shim";
+        let shim = "/home/someone/.cargo/bin/marshal-shim";
         let mut settings = hooks_json();
         for groups in settings["hooks"].as_object_mut().unwrap().values_mut() {
             for g in groups.as_array_mut().unwrap() {
