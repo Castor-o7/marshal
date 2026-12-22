@@ -1196,3 +1196,10 @@ MAR-9, and MUS-47 is MAR-9's follow-up, so neither is repeated here.
   is worse than one wasted wake. A sibling woken into the limit marks itself, and MAR-82 re-offers the mail it
   didn't confirm. The cheaper thing that would help, not yet built: when one of an operator's sessions is marked,
   the roster and Rally may say "others of this operator are probably limited too", without changing delivery.
+- [ ] **MAR-170: A dated ignore for RUSTSEC-2026-0709 (rquickjs-sys), until myko moves to rquickjs 0.15.** The
+  advisory (memory-safety bugs in the QuickJS engine rquickjs-sys vendors before 0.15.0) fails `dependency-audit` on
+  every pull request. The engine is linked into `marshal-daemon`, but it takes hostile JavaScript run in it, and no
+  route reaches it: that relies on MAR-102's front refusing `/myko/mcp`, and on myko's own port serving MCP only at a
+  secret path. Josh chose the ignore on 2026-12-22. **It's temporary: the real fix is myko moving to rquickjs 0.15**,
+  since every myko-server up to 8.1.0 needs 0.12. Done when: `deny.toml` lists it with that reason and a review by
+  2027-01-22, and `cargo deny check` passes.
