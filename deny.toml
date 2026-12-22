@@ -35,6 +35,18 @@ ignore = [
   # UI, leptos-use. Drop this entry once Marshal's own timestamps and myko move
   # to jiff or time.
   { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, not a vulnerability; Marshal's own timestamps plus myko, ts-rs, postgres-types, rquickjs-core and leptos-use; review by 2027-02-17" },
+  # rquickjs-sys 0.12.1, through rquickjs -> myko-server: memory-safety bugs in
+  # the QuickJS engine it vendors, fixed in 0.15.0. A real vulnerability, and the
+  # engine is linked into marshal-daemon, but it takes hostile JavaScript run in
+  # it. myko runs JavaScript only for its MCP `execute` tool, and no route
+  # reaches that: this relies on the MAR-102 front (crates/daemon/src/front.rs),
+  # which refuses /myko/mcp on the public port, with --tls or without, and on
+  # myko's own loopback port serving MCP only at a secret path made at each start
+  # (tests/front_e2e.rs tests both). Whoever changes the front must look at this
+  # entry again. Temporary (MAR-170): the real fix is myko moving to rquickjs
+  # 0.15. Every myko-server up to 8.1.0 needs 0.12, and it isn't an optional
+  # feature there. Drop this entry when Marshal takes a myko on 0.15.
+  { id = "RUSTSEC-2026-0709", reason = "rquickjs-sys: needs hostile JavaScript run in QuickJS; no route reaches it, which relies on the MAR-102 front refusing /myko/mcp; temporary until myko moves to rquickjs 0.15; review by 2027-01-22" },
 ]
 
 [licenses]
