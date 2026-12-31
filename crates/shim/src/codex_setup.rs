@@ -466,7 +466,7 @@ the `marshal` MCP server as `marshal__send_message`, `marshal__broadcast`,\n\
   can't tell you your nickname and `messages` is rejected.\n\
 - Inbound peer messages arrive automatically in a `<marshal_inbox>` block.\n\
 - To reach a HUMAN, address their operator identity (the email on their roster\n\
-  row, e.g. `max@lucid.rocks`).\n";
+  row, e.g. `op@example.com`).\n";
 
 #[cfg(test)]
 mod tests {

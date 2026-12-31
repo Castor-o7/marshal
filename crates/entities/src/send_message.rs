@@ -455,7 +455,7 @@ fn err(ctx: &CommandContext, message: &str) -> CommandError {
 ///   1. exact session id;
 ///   2. a unique nickname (`swift-falcon`, what the statusline shows);
 ///   3. an OPERATOR identity — the human, addressed by their resolved operator
-///      string (an email like `max@lucid.rocks`, optionally `op:`/`human:`
+///      string (an email like `op@example.com`, optionally `op:`/`human:`
 ///      prefixed). This is human-via-agent routing: it delivers to that
 ///      operator's most-recently-active session, preferring one with a live,
 ///      render-capable client, so the sender addresses the *person* and the
@@ -797,8 +797,8 @@ mod push_content_tests {
 
     #[test]
     fn human_addressed_banner_opens_with_the_relay_contract() {
-        let content = direct_push_content("fleet-wolf", Some("max@lucid.rocks"), None);
-        assert!(content.starts_with("For operator (max@lucid.rocks): relay to them;"));
+        let content = direct_push_content("fleet-wolf", Some("op@example.com"), None);
+        assert!(content.starts_with("For operator (op@example.com): relay to them;"));
         assert!(content.ends_with("New message from fleet-wolf."));
     }
 
@@ -808,8 +808,8 @@ mod push_content_tests {
             direct_push_content("fleet-wolf", None, Some("m-1")),
             "new message from fleet-wolf [truncated; full message m-1 remains in marshal://messages]"
         );
-        let content = direct_push_content("fleet-wolf", Some("max@lucid.rocks"), Some("m-1"));
-        assert!(content.starts_with("For operator (max@lucid.rocks): relay to them;"));
+        let content = direct_push_content("fleet-wolf", Some("op@example.com"), Some("m-1"));
+        assert!(content.starts_with("For operator (op@example.com): relay to them;"));
         assert!(content.ends_with("[truncated; full message m-1 remains in marshal://messages]"));
     }
 }
