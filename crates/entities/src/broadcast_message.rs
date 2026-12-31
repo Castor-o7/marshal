@@ -227,7 +227,7 @@ impl CommandHandler for BroadcastMessage {
             // Persist a direct Message so it lands in the target's inbox and is
             // pulled next turn regardless of live state. The body carries the
             // room context so the recipient knows it came from a broadcast. A
-            // human @mention (`@max@lucid.rocks`) carries `to_operator` so it's
+            // human @mention (`@op@example.com`) carries `to_operator` so it's
             // surfaced to the person, same as a direct human-addressed send.
             let ping = Message {
                 response_required: self.response_required,
@@ -330,10 +330,10 @@ fn err(ctx: &CommandContext, message: &str) -> CommandError {
 /// Extract `@mention` handles from a broadcast body. A mention is an `@` at a
 /// word boundary (start of string or after whitespace) followed by a handle
 /// run: alphanumerics plus `. _ - + : @` — covering nicknames (`swift-falcon`),
-/// operator emails (`max@lucid.rocks`), and `op:`/`human:` prefixes. Trailing
+/// operator emails (`op@example.com`), and `op:`/`human:` prefixes. Trailing
 /// sentence punctuation is trimmed. The word-boundary rule means a bare email
-/// in prose (`ping max@x.com`) is NOT a mention; address the human as
-/// `@max@x.com`.
+/// in prose (`ping op@example.com`) is NOT a mention; address the human as
+/// `@op@example.com`.
 fn parse_mentions(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
     let mut out = Vec::new();
@@ -375,8 +375,8 @@ mod tests {
             vec!["swift-falcon"]
         );
         assert_eq!(
-            parse_mentions("@max@lucid.rocks your call on the redeploy"),
-            vec!["max@lucid.rocks"]
+            parse_mentions("@op@example.com your call on the redeploy"),
+            vec!["op@example.com"]
         );
         assert_eq!(
             parse_mentions("cc @op:trevor and @human:max"),
@@ -392,8 +392,8 @@ mod tests {
     #[test]
     fn ignores_bare_emails_and_stray_ats() {
         // A bare email in prose is NOT a mention — the '@' isn't at a word
-        // boundary. To reach the human you write `@max@x.com`.
-        assert!(parse_mentions("ping max@x.com when ready").is_empty());
+        // boundary. To reach the human you write `@op@example.com`.
+        assert!(parse_mentions("ping op@example.com when ready").is_empty());
         assert!(parse_mentions("no mentions here").is_empty());
         assert!(parse_mentions("look @ this").is_empty());
         assert!(parse_mentions("").is_empty());
@@ -401,7 +401,7 @@ mod tests {
 }
 
 /// The channel banner for an `@mention` ping. Same split as a direct send: an
-/// agent mention stays a concise ping; a human mention (`@max@lucid.rocks`)
+/// agent mention stays a concise ping; a human mention (`@op@example.com`)
 /// opens with the relay-to-operator contract.
 pub(crate) fn mention_push_content(
     from_nickname: &str,
@@ -433,8 +433,8 @@ mod push_content_tests {
 
     #[test]
     fn human_mention_banner_opens_with_the_relay_contract() {
-        let content = mention_push_content("fleet-wolf", "everyone", Some("max@lucid.rocks"), None);
-        assert!(content.starts_with("For operator (max@lucid.rocks): relay to them;"));
+        let content = mention_push_content("fleet-wolf", "everyone", Some("op@example.com"), None);
+        assert!(content.starts_with("For operator (op@example.com): relay to them;"));
         assert!(content.ends_with("fleet-wolf mentioned you in everyone."));
     }
 
